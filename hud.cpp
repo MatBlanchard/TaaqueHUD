@@ -4,6 +4,7 @@
 #include "raceroom.hpp"
 #include "fuel.hpp"
 #include "shift_advisor.hpp"
+#include "updater.hpp"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <dwmapi.h>
@@ -1990,6 +1991,16 @@ public:
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    int argc = 0;
+    const auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc == 3 && std::wstring(argv[1]) == L"--apply-update") {
+        const int result = updater::apply(argv[2]);
+        LocalFree(argv);
+        return result;
+    }
+    const bool demo = argv && argc == 2 && std::wstring(argv[1]) == L"--demo";
+    const bool skipUpdate = argv && argc == 2 && std::wstring(argv[1]) == L"--skip-update";
+    if (argv) LocalFree(argv);
     const auto processGuard = CreateMutexW(nullptr, FALSE, L"Local\\TaaqueHUD.SingleInstance");
     const DWORD mutexStatus = GetLastError();
     if (!processGuard) return 1;
@@ -1997,11 +2008,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         CloseHandle(processGuard);
         return 0;
     }
+    if (!demo && !skipUpdate && updater::checkAndStage()) {
+        CloseHandle(processGuard);
+        return 0;
+    }
+    if (skipUpdate) {
+        const auto staged = updater::currentPath().parent_path() / updater::staging;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            if (DeleteFileW(staged.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) break;
+            Sleep(50);
+        }
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    int argc = 0;
-    const auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    const bool demo = argv && argc == 2 && std::wstring(argv[1]) == L"--demo";
-    if (argv) LocalFree(argv);
     const int result = Hud(demo).run(instance);
     CloseHandle(processGuard);
     return result;

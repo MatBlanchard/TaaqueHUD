@@ -13,5 +13,5 @@ if /i not "%VSCMD_ARG_TGT_ARCH%"=="x64" (
 rc /nologo /fo "%TEMP%\TaaqueHud.res" hud.rc || exit /b 1
 set "TAAQUE_OUTPUT=%~1"
 if not defined TAAQUE_OUTPUT set "TAAQUE_OUTPUT=TaaqueHUD.exe"
-cl /nologo /std:c++17 /utf-8 /EHsc /W4 /O2 /MT /Fo"%TEMP%\TaaqueHud.obj" hud.cpp /link /subsystem:windows /out:"%TAAQUE_OUTPUT%" "%TEMP%\TaaqueHud.res" user32.lib gdi32.lib shell32.lib dwmapi.lib
+cl /nologo /std:c++17 /utf-8 /EHsc /W4 /O2 /MT /Fo"%TEMP%\TaaqueHud.obj" hud.cpp /link /subsystem:windows /out:"%TAAQUE_OUTPUT%" "%TEMP%\TaaqueHud.res" user32.lib gdi32.lib shell32.lib dwmapi.lib winhttp.lib bcrypt.lib
 exit /b %errorlevel%

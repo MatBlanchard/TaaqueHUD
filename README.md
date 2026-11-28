@@ -2,13 +2,15 @@
 
 ## Télécharger
 
-[Télécharger TaaqueHUD.exe pour Windows x64](https://github.com/MatBlanchard/TaaqueHUD/raw/refs/heads/main/downloads/TaaqueHUD.exe)
-
-SHA-256 de la première version publiée : `55e0fd29a99f75d0df5a1b17d6896f9c69b15b4596e3e2b2d3e1289e319c1de4`.
+[Télécharger TaaqueHUD.exe pour Windows x64](https://github.com/MatBlanchard/TaaqueHUD/releases/latest)
 
 HUD Windows x64 écrit en C++17 avec Win32. Il lit la mémoire partagée `$R3E` de RaceRoom (API 3.6).
 
 ## Lancement
+
+À partir de la version 1.1.0, le HUD vérifie automatiquement les nouvelles releases GitHub au démarrage. Lorsqu’une version plus récente est disponible, il télécharge l’exécutable, contrôle son empreinte SHA-256 et redémarre après l’installation. Sans connexion ou si le fichier ne peut pas être vérifié, la version installée démarre normalement.
+
+Pour publier une mise à jour, incrémentez `currentVersion` dans `updater.hpp`, compilez, puis incluez `downloads/TaaqueHUD.exe` et son empreinte SHA-256 minuscule dans `downloads/TaaqueHUD.sha256` dans le commit marqué par le tag de release `vMAJEUR.MINEUR.CORRECTIF`.
 
 Double-cliquez sur `TaaqueHUD.exe`. L’exécutable fonctionne sans Python. Lancez RaceRoom en mode fenêtré sans bordure pour afficher les widgets par-dessus le jeu.
 
