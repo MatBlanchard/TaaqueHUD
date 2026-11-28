@@ -29,6 +29,9 @@ constexpr int appIconResource = 101;
 constexpr UINT trayIconId = 1;
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr UINT trayExit = 1;
+constexpr UINT trayNewProfile = 100;
+constexpr UINT trayProfileBase = 200;
+constexpr int profileLimit = 24;
 
 enum class Kind { Best, Delta, Motec, Tires, PedalGraph, Fuel, General, Radar, StartLights, RaceInfo, Notice, Customize, Editor };
 
@@ -149,11 +152,14 @@ class Canvas {
     HDC dc_;
     double scale_;
     int x_ = 0, y_ = 0;
+    bool opaque_ = false;
 
     int pixel(double value) const { return static_cast<int>(std::lround(value * scale_)); }
 
 public:
-    Canvas(HDC dc, double scale) : dc_(dc), scale_(scale) { SetBkMode(dc_, TRANSPARENT); }
+    Canvas(HDC dc, double scale, bool opaque = false) : dc_(dc), scale_(scale), opaque_(opaque) {
+        SetBkMode(dc_, TRANSPARENT);
+    }
 
     Canvas translated(int x, int y) const {
         auto result = *this;
@@ -236,7 +242,8 @@ public:
         const auto create = [&](int height) {
             return CreateFontW(-height, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL,
                 FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                outlined ? NONANTIALIASED_QUALITY : CLEARTYPE_QUALITY, DEFAULT_PITCH, family);
+                outlined ? (opaque_ ? ANTIALIASED_QUALITY : NONANTIALIASED_QUALITY) : CLEARTYPE_QUALITY,
+                DEFAULT_PITCH, family);
         };
         auto font = create(pixel(size));
         const auto old = SelectObject(dc_, font);
@@ -334,6 +341,8 @@ class Hud {
     ULONGLONG noticeUntil_ = 0;
     ULONGLONG started_ = GetTickCount64();
     std::filesystem::path layout_;
+    std::filesystem::path profileDirectory_;
+    int activeProfile_ = 1;
     SharedMemory source_;
     Sectors sectors_;
     LapDelta lapDelta_;
@@ -368,6 +377,26 @@ class Hud {
     void showTrayMenu(POINT anchor) {
         const auto menu = CreatePopupMenu();
         if (!menu) return;
+        if (!profileDirectory_.empty()) {
+            if (const auto profiles = CreatePopupMenu()) {
+                int next = 0;
+                for (int id = 1; id <= profileLimit; ++id) {
+                    if (id != 1 && !profileExists(id)) {
+                        if (!next) next = id;
+                        continue;
+                    }
+                    const auto label = id == 1 ? std::wstring(L"Profil par défaut") : L"Profil " + std::to_wstring(id);
+                    AppendMenuW(profiles, MF_STRING | (id == activeProfile_ ? MF_CHECKED : MF_UNCHECKED),
+                                trayProfileBase + id, label.c_str());
+                }
+                AppendMenuW(profiles, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(profiles, MF_STRING | (next ? MF_ENABLED : MF_GRAYED), trayNewProfile,
+                            L"Nouveau profil (copier le profil actif)");
+                if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(profiles), L"&Profils")) {
+                    DestroyMenu(profiles);
+                }
+            }
+        }
         AppendMenuW(menu, MF_STRING | (demo_ ? MF_CHECKED : MF_UNCHECKED), trayTest, L"Mode &test");
         AppendMenuW(menu, MF_STRING, trayExit, L"&Quitter Taaque HUD");
         const auto owner = widgets_.front().window;
@@ -377,6 +406,16 @@ class Hud {
         DestroyMenu(menu);
         PostMessageW(owner, WM_NULL, 0, 0);
         if (command == trayExit) PostQuitMessage(0);
+        if (command == trayNewProfile) {
+            for (int id = 2; id <= profileLimit; ++id) {
+                if (!profileExists(id)) {
+                    selectProfile(id, true);
+                    break;
+                }
+            }
+        } else if (command > trayProfileBase && command <= trayProfileBase + profileLimit) {
+            selectProfile(static_cast<int>(command - trayProfileBase), false);
+        }
         if (command == trayTest) {
             demo_ = !demo_;
             edit_ = demo_;
@@ -394,11 +433,69 @@ class Hud {
         }
     }
 
-    void readLayout() {
+    std::filesystem::path profilePath(int id) const {
+        return profileDirectory_ / (id == 1 ? std::wstring(L"layout.json")
+                                             : L"layout-profile-" + std::to_wstring(id) + L".json");
+    }
+
+    bool profileExists(int id) const {
+        std::error_code error;
+        return std::filesystem::is_regular_file(profilePath(id), error);
+    }
+
+    void initializeProfiles() {
         wchar_t local[MAX_PATH]{};
         const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
         if (!length || length >= MAX_PATH) return;
-        layout_ = std::filesystem::path(local) / L"Taaque HUD" / L"layout.json";
+        profileDirectory_ = std::filesystem::path(local) / L"Taaque HUD";
+        std::ifstream selected(profileDirectory_ / L"active-profile.txt");
+        int id{};
+        if ((selected >> id) && id >= 2 && id <= profileLimit && profileExists(id)) activeProfile_ = id;
+        layout_ = profilePath(activeProfile_);
+    }
+
+    bool saveActiveProfile(int id) const {
+        std::error_code error;
+        std::filesystem::create_directories(profileDirectory_, error);
+        const auto temp = profileDirectory_ / L"active-profile.tmp";
+        std::ofstream output(temp);
+        output << id << '\n';
+        output.close();
+        const auto target = profileDirectory_ / L"active-profile.txt";
+        return output && MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+
+    void selectProfile(int id, bool create) {
+        if (profileDirectory_.empty() || id < 1 || id > profileLimit || id == activeProfile_ ||
+            (create ? profileExists(id) : id != 1 && !profileExists(id))) return;
+        closeEditor();
+        if (!saveLayout()) return;
+        const auto previous = layout_;
+        layout_ = profilePath(id);
+        if ((create && !saveLayout()) || !saveActiveProfile(id)) {
+            layout_ = previous;
+            return;
+        }
+        activeProfile_ = id;
+        if (!create) {
+            displayOptions_ = defaultDisplayOptions;
+            deltaColors_ = defaultColors;
+            motecColors_ = defaultMotecColors;
+            motecBackgroundColor_[0] = background;
+            tireColors_ = defaultTireColors;
+            pedalColors_ = defaultPedalColors;
+            for (auto& widget : widgets_) {
+                widget.scale = widget.verticalScale = 1.0;
+                setDefaultPosition(widget);
+            }
+            readLayout();
+            widgets_[1].height = deltaLayout(cards_).height;
+            for (auto& widget : widgets_) place(widget, false);
+        }
+        tick();
+    }
+
+    void readLayout() {
         std::ifstream file(layout_);
         const std::string content{std::istreambuf_iterator<char>(file), {}};
         for (std::size_t i = 0; i < displayOptions_.size(); ++i) {
@@ -460,8 +557,8 @@ class Hud {
         }
     }
 
-    void saveLayout() const {
-        if (layout_.empty()) return;
+    bool saveLayout() const {
+        if (layout_.empty()) return false;
         std::error_code error;
         std::filesystem::create_directories(layout_.parent_path(), error);
         auto temp = layout_;
@@ -501,7 +598,7 @@ class Hud {
              << "  \"motecBackgroundColor\": " << motecBackgroundColor_[0] << "\n";
         file << "}\n";
         file.close();
-        if (file) MoveFileExW(temp.c_str(), layout_.c_str(), MOVEFILE_REPLACE_EXISTING);
+        return file && MoveFileExW(temp.c_str(), layout_.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
 
     static void setDefaultPosition(Widget& widget) {
@@ -686,6 +783,7 @@ class Hud {
         if (result.lap) result.previous = times;
         result.previousLap = 93.214f;
         result.maxEngineRpm = 9200.f;
+        result.speedKmh = 84.f + static_cast<float>(std::fmod(elapsed * 12, 160.0));
         result.shiftRpm = 8300.f;
         const int demoGear = 2 + (static_cast<int>(elapsed / 2.5) % 5);
         result.gear = demoGear;
@@ -735,7 +833,18 @@ class Hud {
         return !IsRectEmpty(&bounds) && MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL);
     }
 
+    static bool desktopIsActive() {
+        const auto foreground = GetForegroundWindow();
+        if (!foreground || foreground == GetDesktopWindow() || foreground == GetShellWindow()) return true;
+        const auto root = GetAncestor(foreground, GA_ROOT);
+        wchar_t className[64]{};
+        GetClassNameW(root ? root : foreground, className, static_cast<int>(std::size(className)));
+        return wcscmp(className, L"Progman") == 0 || wcscmp(className, L"WorkerW") == 0 ||
+               wcscmp(className, L"Shell_TrayWnd") == 0 || wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
+    }
+
     bool raceRoomInFront() {
+        if (desktopIsActive()) return false;
         RECT raceBounds{};
         DWORD pid = 0;
         if (!raceWindow_ || !GetWindowThreadProcessId(raceWindow_, &pid) || pid != racePid_ ||
@@ -1320,6 +1429,7 @@ class Hud {
         Frame example{};
         example.gear = 4;
         example.engineRpm = previewRpm;
+        example.speedKmh = 186.f;
         example.maxEngineRpm = std::max(9000.f, previewRpm + revLimiterWarning_ + 100.f);
         example.shiftRpm = target;
         drawMotec(canvas.translated(351, 380), &example, true);
@@ -1482,10 +1592,9 @@ class Hud {
         canvas.text(center, 74, gearLabel, 61, showRed ? lit : white, true, true, true);
         const auto rpmLabel = rpm ? std::to_wstring(std::lround(*rpm)) + L"  tr/min" : L"—  tr/min";
         canvas.text(center, 115, rpmLabel, 15, showRed || nearTarget ? lit : white, true, true, true);
-        if (target > 0) {
-            const std::wstring label = frame->advisedShiftRpm ? L"Cible calculée  " : L"Repère d’origine  ";
-            canvas.text(center, 132, label + std::to_wstring(std::lround(target)), 10, white, false, true, true);
-        }
+        const auto speed = frame ? frame->speedKmh : std::nullopt;
+        const auto speedLabel = speed ? std::to_wstring(std::lround(*speed)) : L"—";
+        canvas.text(center, 132, speedLabel + L" km/h", 12, white, true, true, true);
     }
 
     static COLORREF mixColor(COLORREF from, COLORREF to, float weight) {
@@ -1699,6 +1808,17 @@ class Hud {
                           pedalColors_[ThrottleColor], pedalColors_[TractionColor], windowMs);
     }
 
+    static HBITMAP dib32(HDC target, SIZE size, void** pixels) {
+        BITMAPINFO bitmap{};
+        bitmap.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bitmap.bmiHeader.biWidth = size.cx;
+        bitmap.bmiHeader.biHeight = -size.cy;
+        bitmap.bmiHeader.biPlanes = 1;
+        bitmap.bmiHeader.biBitCount = 32;
+        bitmap.bmiHeader.biCompression = BI_RGB;
+        return CreateDIBSection(target, &bitmap, DIB_RGB_COLORS, pixels, nullptr, 0);
+    }
+
     void paint(const Widget& widget) const {
         PAINTSTRUCT paint{};
         const auto target = BeginPaint(widget.window, &paint);
@@ -1706,10 +1826,21 @@ class Hud {
         GetClientRect(widget.window, &client);
         const auto buffer = CreateCompatibleDC(target);
         const bool solid = !isWidget(widget.kind);
-        const auto bitmap = CreateCompatibleBitmap(target, solid ? client.right : widget.width,
-                                                   solid ? client.bottom : widget.height);
+        const bool smooth = widget.kind == Kind::Motec || widget.kind == Kind::Delta;
+        const int factor = smooth ? 3 : 1;
+        const SIZE original{widget.width * factor, widget.height * factor};
+        void* samples = nullptr;
+        const auto bitmap = smooth ? dib32(target, original, &samples)
+            : CreateCompatibleBitmap(target, solid ? client.right : original.cx,
+                                     solid ? client.bottom : original.cy);
+        if (!buffer || !bitmap) {
+            if (bitmap) DeleteObject(bitmap);
+            if (buffer) DeleteDC(buffer);
+            EndPaint(widget.window, &paint);
+            return;
+        }
         const auto old = SelectObject(buffer, bitmap);
-        const Canvas canvas(buffer, solid ? widget.scale : 1.0);
+        const Canvas canvas(buffer, solid ? widget.scale : factor, solid);
         const int w = widget.width;
         const int h = widget.height;
         canvas.rect(0, 0, w, h, solid ? background : transparentKey);
@@ -1753,7 +1884,8 @@ class Hud {
         if (solid) {
             BitBlt(target, 0, 0, client.right, client.bottom, buffer, 0, 0, SRCCOPY);
         } else {
-            presentWidget(widget, target, buffer, {w, h}, {client.right, client.bottom});
+            presentWidget(widget, target, buffer, original, {client.right, client.bottom},
+                          static_cast<const DWORD*>(samples));
         }
         SelectObject(buffer, old);
         DeleteObject(bitmap);
@@ -1761,29 +1893,23 @@ class Hud {
         EndPaint(widget.window, &paint);
     }
 
-    void presentWidget(const Widget& widget, HDC target, HDC source, SIZE original, SIZE size) const {
-        BITMAPINFO bitmap{};
-        bitmap.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bitmap.bmiHeader.biWidth = size.cx;
-        bitmap.bmiHeader.biHeight = -size.cy;
-        bitmap.bmiHeader.biPlanes = 1;
-        bitmap.bmiHeader.biBitCount = 32;
-        bitmap.bmiHeader.biCompression = BI_RGB;
+    void presentWidget(const Widget& widget, HDC target, HDC source, SIZE original, SIZE size,
+                       const DWORD* samples) const {
         void* pixels = nullptr;
-        const auto surface = CreateDIBSection(target, &bitmap, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        const auto surface = dib32(target, size, &pixels);
         if (!surface) return;
         const auto layer = CreateCompatibleDC(target);
         if (layer) {
             const auto old = SelectObject(layer, surface);
             SetStretchBltMode(layer, COLORONCOLOR);
-            if (widget.kind == Kind::Radar && displayOptions_[RadarRound]) {
+            if (!samples && widget.kind == Kind::Radar && displayOptions_[RadarRound]) {
                 Canvas(layer, 1.0).rect(0, 0, size.cx, size.cy, transparentKey);
                 const auto scale = std::min(double(size.cx) / original.cx, double(size.cy) / original.cy);
                 const int width = static_cast<int>(std::lround(original.cx * scale));
                 const int height = static_cast<int>(std::lround(original.cy * scale));
                 StretchBlt(layer, (size.cx - width) / 2, (size.cy - height) / 2, width, height,
                            source, 0, 0, original.cx, original.cy, SRCCOPY);
-            } else {
+            } else if (!samples) {
                 StretchBlt(layer, 0, 0, size.cx, size.cy, source, 0, 0, original.cx, original.cy, SRCCOPY);
             }
             GdiFlush();
@@ -1793,12 +1919,35 @@ class Hud {
             const auto backgroundColor = motecBackgroundColor_[0];
             const DWORD motecPixel = (alpha << 24) | ((GetRValue(backgroundColor) * alpha / 255) << 16) |
                 ((GetGValue(backgroundColor) * alpha / 255) << 8) | (GetBValue(backgroundColor) * alpha / 255);
-            auto* pixel = static_cast<DWORD*>(pixels);
-            for (LONG i = 0; i < size.cx * size.cy; ++i) {
-                const DWORD color = pixel[i] & 0x00ffffff;
-                if (color == 0x00010001) pixel[i] = hitAlpha;
-                else if (widget.kind == Kind::Motec && color == 0x00020002) pixel[i] = motecPixel;
-                else pixel[i] = color | 0xff000000;
+            const bool motec = widget.kind == Kind::Motec;
+            const auto premultiply = [=](DWORD value) -> DWORD {
+                const DWORD color = value & 0x00ffffff;
+                if (color == 0x00010001) return hitAlpha;
+                if (motec && color == 0x00020002) return motecPixel;
+                return color | 0xff000000;
+            };
+            auto* output = static_cast<DWORD*>(pixels);
+            if (samples) {
+                // Blend subpixel samples after resolving transparency to eliminate colored fringes.
+                constexpr DWORD channels = 0x00ff00ff;
+                const auto average = [channels](DWORD a, DWORD b, DWORD c, DWORD d) {
+                    return (((a & channels) + (b & channels) + (c & channels) + (d & channels) + 0x00020002)
+                            >> 2) & channels;
+                };
+                for (LONG y = 0; y < size.cy; ++y) {
+                    const auto rowA = (4 * y + 1) * original.cy / (4 * size.cy) * original.cx;
+                    const auto rowB = (4 * y + 3) * original.cy / (4 * size.cy) * original.cx;
+                    for (LONG x = 0; x < size.cx; ++x) {
+                        const auto a = (4 * x + 1) * original.cx / (4 * size.cx);
+                        const auto b = (4 * x + 3) * original.cx / (4 * size.cx);
+                        const DWORD p = premultiply(samples[rowA + a]), q = premultiply(samples[rowA + b]);
+                        const DWORD r = premultiply(samples[rowB + a]), s = premultiply(samples[rowB + b]);
+                        output[y * size.cx + x] = average(p, q, r, s) |
+                            (average(p >> 8, q >> 8, r >> 8, s >> 8) << 8);
+                    }
+                }
+            } else {
+                for (LONG i = 0; i < size.cx * size.cy; ++i) output[i] = premultiply(output[i]);
             }
             POINT origin{};
             BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
@@ -1933,6 +2082,7 @@ public:
 
     int run(HINSTANCE instance) {
         for (auto& widget : widgets_) setDefaultPosition(widget);
+        initializeProfiles();
         readLayout();
         appIcon_ = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(appIconResource), IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));

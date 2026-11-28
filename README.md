@@ -14,8 +14,10 @@ Pour publier une mise à jour, incrémentez `currentVersion` dans `updater.hpp`,
 
 Double-cliquez sur `TaaqueHUD.exe`. L’exécutable fonctionne sans Python. Lancez RaceRoom en mode fenêtré sans bordure pour afficher les widgets par-dessus le jeu.
 
-Les widgets apparaissent en piste quand RaceRoom est visible et devant les autres fenêtres sur son écran. Ils restent affichés si le clavier est actif sur un autre écran et que le jeu reste dégagé. Ils se masquent si le jeu est recouvert ou minimisé, dans les menus, au garage, en pause ou pendant un replay.
+Les widgets apparaissent en piste quand RaceRoom est visible et devant les autres fenêtres sur son écran. Ils restent affichés si une autre application est active et que le jeu reste dégagé. Ils se masquent si le Bureau Windows est actif, si le jeu est recouvert ou minimisé, dans les menus, au garage, en pause ou pendant un replay.
 Une seule instance du HUD peut tourner dans la session Windows.
+
+Dans le menu de l’icône près de l’horloge, **Profils → Nouveau profil** copie les réglages actuels dans un profil indépendant et l’active. Le même menu permet de revenir au profil par défaut ou de choisir un profil numéroté. Le HUD restaure le dernier profil utilisé au lancement.
 
 Pour essayer les widgets avec des chronos simulés, depuis le dossier du projet :
 
@@ -48,7 +50,7 @@ La disposition est sauvegardée dans `%LOCALAPPDATA%\Taaque HUD\layout.json`. Un
 
 ## Passage des rapports
 
-Le MoTeC apprend en piste la puissance à plein gaz et les démultiplications estimées pour la voiture en cours. À vitesse égale, il cherche le régime auquel le rapport suivant fournit plus de puissance. Tant que les deux rapports et le croisement ne sont pas suffisamment couverts, il utilise le repère de régime du jeu, ou 92 % du régime maximal si ce repère manque. L’apprentissage est réinitialisé après un retour hors piste ou un changement de voiture ou de session.
+Le MoTeC affiche le régime moteur et la vitesse en km/h sous le rapport. Il apprend en piste la puissance à plein gaz et les démultiplications estimées pour la voiture en cours. À vitesse égale, il cherche le régime auquel le rapport suivant fournit plus de puissance. Tant que les deux rapports et le croisement ne sont pas suffisamment couverts, il utilise le repère de régime du jeu, ou 92 % du régime maximal si ce repère manque. L’apprentissage est réinitialisé après un retour hors piste ou un changement de voiture ou de session.
 
 Dans **Personnaliser le HUD → MoTeC → Seuils**, réglez la plage autour de la cible (±200 tr/min par défaut). Le régime passe en jaune dans la plage, puis en rouge au-dessus. Le curseur **Alerte avant le rupteur** règle de 0 à 1 500 tr/min l’avance du rouge sur le régime maximal transmis par RaceRoom, par pas de 25 tr/min et avec 200 tr/min par défaut. Cette alerte reste prioritaire, même au dernier rapport ou sans cible de passage.
 

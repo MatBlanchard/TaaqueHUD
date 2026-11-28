@@ -80,6 +80,7 @@ struct Frame {
     float clutch = -1.f, steering = -2.f;
     std::optional<float> advisedShiftRpm;
     std::optional<float> engineRpm, maxEngineRpm, shiftRpm;
+    std::optional<float> speedKmh;
     std::array<Tire, 4> tires;
 };
 
@@ -188,6 +189,9 @@ inline std::optional<Frame> decode(const void* data, std::wstring& status) {
 
     std::array<float, 3> engine{};
     int gear{};
+    float carSpeed{};
+    read(carSpeed, 1392);
+    if (carSpeed >= 0.f && carSpeed < 500.f) frame.speedKmh = carSpeed * 3.6f;
     read(engine, 1396);
     read(frame.engineTorque, 336);
     read(frame.simulationTicks, 44);
