@@ -238,7 +238,12 @@ inline std::optional<Frame> decode(const void* data, std::wstring& status, bool&
     frame.current = durations(current);
     if (currentLap >= 0.f && std::isfinite(currentLap)) frame.currentLap = currentLap;
     frame.previousLap = positive(previousLap);
-    if (frame.previousLap) frame.previous = durations(previous);
+    frame.previous = durations(previous);
+    if (!frame.previousLap && frame.lastLapValid && frame.previous[2]) {
+        // The last cumulative split is the finish time, even while the separate total is unavailable.
+        frame.previousLap = positive(previous[2]);
+    }
+    if (!frame.previousLap) frame.previous = {};
     frame.reference = durations(reference);
     for (std::size_t i = 0; i < records.size(); ++i) frame.records[i] = positive(records[i]);
 

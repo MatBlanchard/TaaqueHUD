@@ -14,6 +14,8 @@ Double-cliquez sur `TaaqueHUD.exe`. L’exécutable fonctionne sans Python. Lanc
 
 Les widgets apparaissent en piste quand RaceRoom est visible et devant les autres fenêtres sur son écran. Ils restent affichés si une autre application est active et que le jeu reste dégagé. Ils se masquent si le Bureau Windows est actif, si le jeu est recouvert ou minimisé, dans les menus, au garage, en pause ou pendant un replay.
 
+Dans la liste des profils, utilisez les flèches d’**Écran du HUD** pour placer tous les widgets sur un moniteur, même si RaceRoom tourne sur un autre. Le choix reste mémorisé sur ce PC. **Placement libre** permet de répartir les widgets entre les écrans. Si l’écran choisi est déconnecté, le HUD utilise l’écran principal et revient à l’écran choisi quand Windows le détecte à nouveau.
+
 Le menu de l’icône Taaque HUD propose **Ouvrir le dossier des journaux**. Le fichier `timing.log` enregistre les resets, les changements de visibilité, le chrono et le delta brut de RaceRoom ainsi que le delta affiché. Si une fenêtre recouvre le jeu, le journal indique aussi son exécutable, sa classe et les dimensions du recouvrement. Il reste sur le PC. Au-delà de 1 Mio, le journal précédent est conservé dans `timing.previous.log`.
 Une seule instance du HUD peut tourner dans la session Windows.
 
@@ -41,7 +43,7 @@ Avec les outils C++ x64 de Visual Studio (MSVC) et le SDK Windows, exécutez :
 - **Réglages par défaut** rétablit la position, les dimensions et les options du widget sélectionné après confirmation.
 - Dans **Barre delta**, réglez la largeur et la hauteur séparément, choisissez les éléments affichés et personnalisez les couleurs de l’avance, du retard, des secteurs améliorés, des records, du texte et du repère de la barre. Sélectionnez une couleur puis ajustez ses trois curseurs RVB. Le panneau affiche un aperçu des réglages.
 - Dans **Barre delta → Polices**, choisissez séparément la police et la taille de la valeur du delta, des secteurs, du temps estimé et du dernier tour. Le widget s’ajuste à la hauteur du contenu.
-- Dans **Barre delta**, cliquez sur **Associer une touche**, puis appuyez sur une touche du clavier ou un bouton du volant. Ce raccourci bascule en piste entre le meilleur tour personnel et le dernier tour valide. Il est sauvegardé par profil. Le mode dernier tour demande un tour valide complet enregistré par le HUD.
+- Dans **Barre delta**, cliquez sur **Associer une touche**, puis appuyez sur une touche du clavier ou un bouton du volant. Ce raccourci bascule en piste entre le meilleur tour personnel et le dernier tour valide. Il est sauvegardé par profil. Le mode dernier tour conserve sa référence quand un tour est invalidé. En l’absence d’une trace complète, le delta peut être estimé à partir des secteurs du dernier tour valide et s’affiche avec le symbole `≈`.
 - Le secteur en cours affiche son chrono en direct et les secteurs suivants restent masqués. Activez **Secteurs chronométrés seulement** pour masquer aussi le secteur en cours si son chrono est indisponible. S1, S2 et S3 gardent chacun leur colonne.
 - **Garder le delta si le tour est invalide** est activé par défaut. Le HUD affiche le delta de RaceRoom en direct. Si ce delta manque, il peut l’estimer à partir du chrono, de la position sur le circuit et du meilleur tour personnel.
 - **Clic gauche maintenu + glisser** déplace le widget depuis toute sa surface, y compris les bords et les zones transparentes.
@@ -72,7 +74,7 @@ Tous les chronos utilisent le format `min:sec.mmm`. Le delta indique aussi le si
 - Au passage de la ligne, les secteurs du tour terminé restent affichés cinq secondes. Le HUD affiche ensuite les temps des secteurs terminés du nouveau tour et le chrono en direct de son secteur en cours.
 - Si RaceRoom arrête le chrono officiel après une sortie de piste, le HUD poursuit le chronométrage avec l’horloge de simulation. Le secteur touché s’affiche en rouge à sa fin.
 - Après **Recommencer**, le widget Delta se masque pendant l’élan. Le delta revient avec le nouveau chrono et les secteurs réapparaissent à mesure qu’ils sont chronométrés.
-- **Temps est.** ajoute le delta courant au temps du tour de référence sélectionné. **Dernier tour** s’affiche quand RaceRoom fournit le chrono du tour précédent et le confirme valide. Ces deux lignes se déplacent avec le delta et les secteurs.
+- **Temps est.** ajoute le delta courant au temps du tour de référence sélectionné. **Dernier tour** s’affiche quand RaceRoom confirme la validité du tour précédent. Si le chrono total manque, le HUD le récupère au dernier secteur. Ces deux lignes se déplacent avec le delta et les secteurs.
 - **Meilleur tour** affiche le meilleur chrono personnel de la session.
 - Le widget **Dernier tour** affiche ce même chrono au format `min:ss.mmm` et se place indépendamment de la barre delta. Sa visibilité se règle dans le profil.
 
@@ -90,7 +92,7 @@ Dans le même panneau, sélectionnez **Froid**, **En plage** ou **Chaud** pour r
 
 ## Pédales
 
-Le widget **Pédales** affiche en direct l’enfoncement de l’accélérateur, du frein et de l’embrayage. Dans les réglages du widget, **Barres verticales** affiche les trois pédales côte à côte, avec un remplissage du bas vers le haut. **Couleurs des barres** permet de choisir la couleur de chaque pédale. L’orientation et les couleurs sont sauvegardées dans le profil.
+Le widget **Pédales** affiche en direct l’enfoncement de l’embrayage, du frein et de l’accélérateur, dans cet ordre. Dans les réglages du widget, **Barres verticales** affiche les trois pédales côte à côte, avec un remplissage du bas vers le haut. **Couleurs des barres** permet de choisir la couleur de chaque pédale. L’orientation et les couleurs sont sauvegardées dans le profil.
 
 Dans **Télémétrie**, la durée du graphique est réglable de 2 à 30 secondes (6 par défaut). L’accélérateur, le frein, le contrôle de traction et l’ABS ont chacun une couleur personnalisable. Les interventions gardent leur couleur dans l’historique et les réglages sont sauvegardés.
 

@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include "raceroom.hpp"
 #include "fuel.hpp"
+#include "hud_displays.hpp"
 #include "lap_counters.hpp"
 #include "last_lap_delta.hpp"
 #include "profile_dialogs.hpp"
@@ -49,6 +50,8 @@ constexpr UINT trayLogs = 3;
 constexpr int profileLimit = 24;
 constexpr int editorTitleHeight = 61, editorCloseLeft = 704;
 constexpr RECT profilePageButton{323, 9, 492, 49};
+constexpr RECT hudScreenPicker{313, 9, 570, 49};
+constexpr RECT previousHudScreen{313, 9, 344, 49}, nextHudScreen{539, 9, 570, 49};
 constexpr RECT newProfileButton{252, 65, 393, 99};
 constexpr RECT copyProfileButton{404, 65, 589, 99};
 constexpr RECT importProfileButton{600, 65, 734, 99};
@@ -516,6 +519,9 @@ class Hud {
     ULONGLONG nextRaceWindowSearch_ = 0;
     HWND coveringWindow_ = nullptr, lastLoggedCoveringWindow_ = nullptr;
     SIZE coveringSize_{};
+    std::vector<hudDisplays::Display> displays_;
+    std::wstring hudScreenDevice_;
+    std::optional<RECT> layoutScreen_;
     bool editChordDown_ = false;
     Widget notice_{Kind::Notice, "", 0, 0, 520, 54};
     Widget customize_{Kind::Customize, "", 0, 0, 220, 40};
@@ -565,7 +571,6 @@ class Hud {
         tireFontOptions[TireTemperatureFont].initial, tireFontOptions[TireBrakeFont].initial};
     std::array<TimingFont, FontRoleCount> timingFonts_{{{0, 27}, {0, 14}, {0, 14}, {0, 14}}};
     ULONGLONG noticeUntil_ = 0;
-    const wchar_t* noticeMessage_ = nullptr;
     int deltaSwitchKey_ = 0;
     WheelButtons wheelButtons_;
     std::optional<WheelButton> deltaWheelButton_;
@@ -759,7 +764,6 @@ class Hud {
             pedalInputColors_ = defaultPedalInputColors;
             for (auto& widget : widgets_) {
                 widget.scale = widget.verticalScale = 1.0;
-                setDefaultPosition(widget);
             }
             applyLayout(*target);
             widgets_[1].height = currentDeltaLayout().height;
@@ -794,6 +798,14 @@ class Hud {
     }
 
     void applyLayout(const profileFile::Layout& layout) {
+        layoutScreen_.reset();
+        if (const auto bounds = layout.position("hudScreenBounds"); bounds && bounds->size() == 4 &&
+            std::all_of(bounds->begin(), bounds->end(), [](double value) {
+                return std::abs(value) <= 1'000'000 && std::trunc(value) == value;
+            }) && (*bounds)[0] < (*bounds)[2] && (*bounds)[1] < (*bounds)[3]) {
+            layoutScreen_ = RECT{static_cast<LONG>((*bounds)[0]), static_cast<LONG>((*bounds)[1]),
+                                 static_cast<LONG>((*bounds)[2]), static_cast<LONG>((*bounds)[3])};
+        }
         for (std::size_t i = 0; i < displayOptions_.size(); ++i) {
             displayOptions_[i] = layout.option(optionNames[i]).value_or(defaultDisplayOptions[i]);
         }
@@ -852,18 +864,19 @@ class Hud {
             relativeLimits_[side] = readInteger(relativeLimitKeys[side], defaultRelativeRows, 0, maxRelativeRows);
         }
         for (auto& widget : widgets_) {
-            if (widget.kind == Kind::PedalInputs) {
-                sizePedalInputs(widget);
-                setDefaultPosition(widget);
-            }
+            if (widget.kind == Kind::PedalInputs) sizePedalInputs(widget);
             if (widget.kind == Kind::Tires) widget.width = tireWidgetWidth();
             const auto values = layout.position(widget.name);
-            if (!validPlacement(values)) continue;
+            if (!validPlacement(values)) {
+                setDefaultPosition(widget);
+                continue;
+            }
             widget.x = static_cast<int>((*values)[0]);
             widget.y = static_cast<int>((*values)[1]);
             widget.scale = (*values)[2];
             widget.verticalScale = values->back();
         }
+        alignLayoutToScreenMode();
     }
 
     std::string serializeLayout(std::wstring_view name) const {
@@ -871,6 +884,11 @@ class Hud {
         file.imbue(std::locale::classic());
         file << "{\n";
         if (const auto encoded = profileFile::quoteName(name)) file << "  \"profileName\": " << *encoded << ",\n";
+        if (layoutScreen_) {
+            const auto& bounds = *layoutScreen_;
+            file << "  \"hudScreenBounds\": [" << bounds.left << ", " << bounds.top << ", "
+                 << bounds.right << ", " << bounds.bottom << "],\n";
+        }
         for (std::size_t i = 0; i < widgets_.size(); ++i) {
             const auto& widget = widgets_[i];
             file << "  \"" << widget.name << "\": [" << widget.x << ", " << widget.y
@@ -997,15 +1015,93 @@ class Hud {
         return tiresBaseWidth + 6 * (tireColumnWidth() - tireBaseColumnWidth);
     }
 
-    static void setDefaultPosition(Widget& widget) {
-        const int screenHeight = GetSystemMetrics(SM_CYSCREEN);
-        const int centered = (GetSystemMetrics(SM_CXSCREEN) - widget.width) / 2;
+    int hudScreenIndex() const {
+        if (hudScreenDevice_.empty()) return 0;
+        const auto display = std::find_if(displays_.begin(), displays_.end(), [this](const auto& candidate) {
+            return candidate.device == hudScreenDevice_;
+        });
+        return display == displays_.end() ? -1 : 1 + static_cast<int>(display - displays_.begin());
+    }
+
+    const hudDisplays::Display* outputDisplay() const {
+        if (hudScreenDevice_.empty() || displays_.empty()) return nullptr;
+        const int index = hudScreenIndex();
+        return index > 0 ? &displays_[index - 1] : &displays_.front();
+    }
+
+    static SIZE widgetSize(const Widget& widget) {
+        return {std::lround(widget.width * widget.scale), std::lround(widget.height * widget.verticalScale)};
+    }
+
+    void alignLayoutToScreenMode(const hudDisplays::Display* previousDisplay = nullptr) {
+        const auto display = outputDisplay();
+        if (display && !layoutScreen_) {
+            for (auto& widget : widgets_) {
+                const POINT position{widget.x, widget.y};
+                MONITORINFO source{};
+                source.cbSize = sizeof(source);
+                const auto monitor = MonitorFromPoint(position, MONITOR_DEFAULTTONEAREST);
+                const auto size = widgetSize(widget);
+                const auto relocated = GetMonitorInfoW(monitor, &source)
+                    ? hudDisplays::relocate(position, size, source.rcWork, display->work)
+                    : hudDisplays::constrain(position, size, display->work);
+                widget.x = relocated.x;
+                widget.y = relocated.y;
+            }
+            layoutScreen_ = display->work;
+        } else if (hudScreenDevice_.empty() && layoutScreen_) {
+            MONITORINFO source{};
+            source.cbSize = sizeof(source);
+            const auto monitor = MonitorFromRect(&*layoutScreen_, MONITOR_DEFAULTTONEAREST);
+            const bool available = previousDisplay || GetMonitorInfoW(monitor, &source);
+            if (available) {
+                const RECT& area = previousDisplay ? previousDisplay->work : source.rcWork;
+                for (auto& widget : widgets_) {
+                    const auto position = hudDisplays::relocate({widget.x, widget.y}, widgetSize(widget),
+                                                                 *layoutScreen_, area);
+                    widget.x = position.x;
+                    widget.y = position.y;
+                }
+            }
+            layoutScreen_.reset();
+        }
+    }
+
+    void updateDisplayPlacement() {
+        for (auto& widget : widgets_) place(widget, false);
+        if (IsWindowVisible(customize_.window)) showCustomizeButton();
+        if (IsWindowVisible(notice_.window)) showLockNotice();
+        if (customizeOpen_) showEditor();
+    }
+
+    void selectHudScreen(int index) {
+        if (index < 0 || index > static_cast<int>(displays_.size())) return;
+        const std::wstring device = index == 0 ? L"" : displays_[index - 1].device;
+        const auto previousDisplay = outputDisplay();
+        const auto quoted = profileFile::quoteName(device);
+        const auto preference = quoted ? "{\"device\": " + *quoted + "}\n" : "{}\n";
+        std::error_code error;
+        if (!profileDirectory_.empty()) std::filesystem::create_directories(profileDirectory_, error);
+        if (profileDirectory_.empty() || error || !writeProfileFile(profileDirectory_ / L"hud-display.json", preference, true)) {
+            profileFeedback(L"Impossible d’enregistrer l’écran du HUD.", true);
+            return;
+        }
+        hudScreenDevice_ = device;
+        alignLayoutToScreenMode(previousDisplay);
+        updateDisplayPlacement();
+        if (!saveLayout()) profileFeedback(L"Impossible d’enregistrer la disposition des widgets.", true);
+    }
+
+    void setDefaultPosition(Widget& widget) const {
+        const auto area = layoutScreen_.value_or(RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)});
+        const int screenWidth = area.right - area.left, screenHeight = area.bottom - area.top;
+        const int centered = (screenWidth - widget.width) / 2;
         switch (widget.kind) {
         case Kind::Best: widget.x = 40; widget.y = 65; break;
         case Kind::LastLap: widget.x = 40; widget.y = 168; break;
         case Kind::Relative: widget.x = 40; widget.y = 250; break;
         case Kind::Damage:
-            widget.x = std::max(40, GetSystemMetrics(SM_CXSCREEN) - raceInfoWidth - widget.width - 36);
+            widget.x = std::max(40, screenWidth - raceInfoWidth - widget.width - 36);
             widget.y = 30;
             break;
         case Kind::Delta: widget.x = centered; widget.y = screenHeight * 2 / 5; break;
@@ -1013,28 +1109,30 @@ class Hud {
         case Kind::Tires: widget.x = 40; widget.y = screenHeight * 3 / 4; break;
         case Kind::PedalGraph: widget.x = centered; widget.y = std::max(0, screenHeight * 7 / 10 - widget.height - 12); break;
         case Kind::PedalInputs:
-            widget.x = std::max(0, GetSystemMetrics(SM_CXSCREEN) / 2 - pedalGraphWidth / 2 - 12 - widget.width);
+            widget.x = std::max(0, screenWidth / 2 - pedalGraphWidth / 2 - 12 - widget.width);
             widget.y = std::max(0, screenHeight * 7 / 10 - pedalGraphHeight - 12 + (pedalGraphHeight - widget.height) / 2);
             break;
         case Kind::Fuel:
-            widget.x = std::max(0, GetSystemMetrics(SM_CXSCREEN) - widget.width - 24);
+            widget.x = std::max(0, screenWidth - widget.width - 24);
             widget.y = std::max(0, screenHeight - widget.height - 40);
             break;
         case Kind::General:
-            widget.x = std::max(0, GetSystemMetrics(SM_CXSCREEN) - widget.width - 24);
+            widget.x = std::max(0, screenWidth - widget.width - 24);
             widget.y = std::max(0, screenHeight - widget.height - 164);
             break;
         case Kind::Radar:
-            widget.x = std::max(0, GetSystemMetrics(SM_CXSCREEN) - widget.width - 38);
+            widget.x = std::max(0, screenWidth - widget.width - 38);
             widget.y = screenHeight / 2 - widget.height / 2;
             break;
         case Kind::StartLights: widget.x = centered; widget.y = screenHeight / 5; break;
         case Kind::RaceInfo:
-            widget.x = std::max(0, GetSystemMetrics(SM_CXSCREEN) - widget.width - 24);
+            widget.x = std::max(0, screenWidth - widget.width - 24);
             widget.y = 65;
             break;
-        default: break;
+        default: return;
         }
+        widget.x += area.left;
+        widget.y += area.top;
     }
 
     void resetEditedWidget() {
@@ -1094,25 +1192,44 @@ class Hud {
         refreshEditor();
     }
 
-    static void place(Widget& widget, bool raise = true) {
-        const int width = static_cast<int>(std::lround(widget.width * widget.scale));
-        const int height = static_cast<int>(std::lround(widget.height * widget.verticalScale));
-        const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        const int right = left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        const int bottom = top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        widget.x = std::clamp(widget.x, left, std::max(left, right - width));
-        widget.y = std::clamp(widget.y, top, std::max(top, bottom - height));
-        SetWindowPos(widget.window, HWND_TOPMOST, widget.x, widget.y, width, height,
+    void place(Widget& widget, bool raise = true) {
+        auto size = widgetSize(widget);
+        POINT position{widget.x, widget.y};
+        if (const auto display = outputDisplay(); display && layoutScreen_) {
+            const auto& area = display->work;
+            position = hudDisplays::relocate(position, size, *layoutScreen_, area);
+            const double fit = std::min({1.0, double(area.right - area.left) / size.cx,
+                                        double(area.bottom - area.top) / size.cy});
+            size = {std::max(1L, std::lround(size.cx * fit)), std::max(1L, std::lround(size.cy * fit))};
+        } else {
+            const LONG left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            const RECT desktop{left, top, left + GetSystemMetrics(SM_CXVIRTUALSCREEN), top + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+            position = hudDisplays::constrain(position, size, desktop);
+            const RECT bounds{position.x, position.y, position.x + size.cx, position.y + size.cy};
+            if (!MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL)) {
+                MONITORINFO info{};
+                info.cbSize = sizeof(info);
+                if (GetMonitorInfoW(MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST), &info)) {
+                    position = hudDisplays::constrain(position, size, info.rcMonitor);
+                }
+            }
+            widget.x = position.x;
+            widget.y = position.y;
+        }
+        SetWindowPos(widget.window, HWND_TOPMOST, position.x, position.y, size.cx, size.cy,
                      SWP_NOACTIVATE | (raise ? 0 : SWP_NOZORDER));
         InvalidateRect(widget.window, nullptr, FALSE);
     }
 
-    static void moveWidget(Widget& widget) {
+    void moveWidget(Widget& widget) {
         POINT cursor{};
         if (!GetCursorPos(&cursor)) return;
-        widget.x = cursor.x - widget.grab.x;
-        widget.y = cursor.y - widget.grab.y;
+        POINT position{cursor.x - widget.grab.x, cursor.y - widget.grab.y};
+        if (const auto display = outputDisplay(); display && layoutScreen_) {
+            position = hudDisplays::relocate(position, widgetSize(widget), display->work, *layoutScreen_);
+        }
+        widget.x = position.x;
+        widget.y = position.y;
         place(widget);
     }
 
@@ -1490,8 +1607,6 @@ class Hud {
             });
         if ((keyboardEdge || wheelEdge) && visible_ && (standaloneDemo_ || GetForegroundWindow() == raceWindow_)) {
             compareLastLap_ = !compareLastLap_;
-            showNotice(compareLastLap_ ? (lastLapComparison_.lapTime ? L"Delta · Dernier tour valide"
-                : L"Delta · En attente d’un dernier tour valide enregistré") : L"Delta · Meilleur tour personnel");
             if (customizeOpen_) refreshEditor();
         }
     }
@@ -1539,7 +1654,7 @@ class Hud {
         frame_ = standaloneDemo_ ? std::optional<Frame>(preview()) : source_.read(status_, timingReset);
         if (timingReset && !sourceTimingReset_) {
             timing_.reset();
-            lastLapTracker_.reset();
+            lastLapTracker_.restartLap();
             if (!demo_) {
                 cards_ = {};
                 tractionNotice_ = {};
@@ -1550,8 +1665,10 @@ class Hud {
         if (demo_ && !standaloneDemo_ && frame_) {
             timing_.update(*frame_, displayOptions_[KeepInvalidDelta], now);
             const bool restarted = restartsStint(timing_.takeResetReason());
-            if (restarted) lastLapTracker_.reset();
-            lastLapTracker_.update(*frame_, displayOptions_[KeepInvalidDelta], now, timing_.sectorClock());
+            if (restarted) lastLapTracker_.restartLap();
+            if (!timing_.waitingForLap() && !timing_.checkingClockReset()) {
+                lastLapTracker_.update(*frame_, displayOptions_[KeepInvalidDelta], now, timing_.sectorClock());
+            }
             lapCounters_.update(*frame_, now, restarted);
             frame_ = preview();
         }
@@ -1565,12 +1682,14 @@ class Hud {
         updateHeadlightFlash(now);
         if (onTrack) {
             if (demo_) {
-                const auto lap = frame_->previousLap;
+                const auto lap = previousValidLap(&*frame_);
                 lastLapComparison_ = {lap && frame_->currentLap && frame_->fuel.progress
                     ? Seconds{*frame_->currentLap - *lap * *frame_->fuel.progress} : Seconds{}, lap};
             } else {
-                if (restartsStint(lapReset)) lastLapTracker_.reset();
-                lastLapComparison_ = lastLapTracker_.update(*frame_, displayOptions_[KeepInvalidDelta], now, displayTiming.sectorClock());
+                if (restartsStint(lapReset)) lastLapTracker_.restartLap();
+                lastLapComparison_ = displayTiming.waitingForLap() || displayTiming.checkingClockReset()
+                    ? LastLapComparison{} : lastLapTracker_.update(*frame_, displayOptions_[KeepInvalidDelta], now,
+                                                                     displayTiming.sectorClock());
             }
             tractionNotice_.update(*frame_, now);
             lapCounters.update(*frame_, now, restartsStint(lapReset));
@@ -1641,7 +1760,7 @@ class Hud {
         if (editChord && !editChordDown_) {
             edit_ = !edit_;
             for (auto& widget : widgets_) applyMode(widget);
-            if (visible_) showNotice();
+            if (visible_) showLockNotice();
         }
         editChordDown_ = editChord;
         updateVisibility();
@@ -1716,6 +1835,8 @@ class Hud {
         value("clock", clock);
         value("sector_clock", frame_ ? timing.sectorClock() : Seconds{});
         value("best", rawBest);
+        value("previous_lap", frame_ ? frame_->previousLap : Seconds{});
+        value("last_reference_lap", lastLapComparison_.lapTime);
         value("raw_delta", rawDelta);
         value("shown_delta", barVisible ? delta : Seconds{});
         timingLog_.write(line.str());
@@ -1770,11 +1891,12 @@ class Hud {
 
     void showCustomizeButton() {
         const auto anchor = !standaloneDemo_ && raceWindow_ ? raceWindow_ : widgets_[1].window;
-        const auto monitor = MonitorFromWindow(anchor, MONITOR_DEFAULTTOPRIMARY);
+        const auto display = outputDisplay();
+        const auto monitor = display ? display->handle : MonitorFromWindow(anchor, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO info{};
         info.cbSize = sizeof(info);
         if (!GetMonitorInfoW(monitor, &info)) return;
-        const auto dpi = GetDpiForWindow(anchor);
+        const auto dpi = display ? dpiOnDisplay(customize_.window, *display) : GetDpiForWindow(anchor);
         customize_.scale = dpi ? dpi / 96.0 : 1.0;
         const auto area = info.rcWork;
         const int width = static_cast<int>(std::lround(customize_.width * customize_.scale));
@@ -1950,7 +2072,7 @@ class Hud {
 
     bool editorTitleAt(POINT point) const {
         return point.y >= 0 && point.y < editorTitleHeight && point.x >= 0 && point.x < editorCloseLeft &&
-               (profilePageOpen_ || !PtInRect(&profilePageButton, point));
+               !PtInRect(profilePageOpen_ ? &hudScreenPicker : &profilePageButton, point);
     }
 
     void editorPress(int x, int y) {
@@ -2169,6 +2291,15 @@ class Hud {
     bool canToggleTestMode() const { return demo_ || frame_.has_value(); }
 
     void profileSettingsPress(POINT point) {
+        const int screen = hudScreenIndex();
+        if (PtInRect(&previousHudScreen, point)) {
+            if (screen != 0) selectHudScreen(std::max(0, screen - 1));
+            return;
+        }
+        if (PtInRect(&nextHudScreen, point)) {
+            if (!displays_.empty()) selectHudScreen(std::max(0, screen) + 1);
+            return;
+        }
         if (PtInRect(&testModeButton, point)) {
             if (!canToggleTestMode()) return;
             if (!demo_) closeEditor();
@@ -2255,15 +2386,23 @@ class Hud {
         }
     }
 
-    void showNotice(const wchar_t* message = nullptr) {
-        noticeMessage_ = message;
+    static UINT dpiOnDisplay(HWND window, const hudDisplays::Display& display) {
+        if (MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != display.handle) {
+            SetWindowPos(window, nullptr, display.work.left, display.work.top, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return GetDpiForWindow(window);
+    }
+
+    void showLockNotice() {
         const auto active = GetForegroundWindow();
-        const auto monitor = MonitorFromWindow(active, MONITOR_DEFAULTTOPRIMARY);
+        const auto display = outputDisplay();
+        const auto monitor = display ? display->handle : MonitorFromWindow(active, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO info{};
         info.cbSize = sizeof(info);
         if (!GetMonitorInfoW(monitor, &info)) return;
         const auto area = info.rcMonitor;
-        const UINT dpi = active ? GetDpiForWindow(active) : 0;
+        const UINT dpi = display ? dpiOnDisplay(notice_.window, *display) : (active ? GetDpiForWindow(active) : 0);
         notice_.scale = dpi ? dpi / 96.0 : 1.0;
         const int width = static_cast<int>(std::lround(notice_.width * notice_.scale));
         const int height = static_cast<int>(std::lround(notice_.height * notice_.scale));
@@ -2291,6 +2430,13 @@ class Hud {
     }
 
     void drawProfileSettings(const Canvas& canvas) const {
+        const int screen = hudScreenIndex();
+        canvas.rect(hudScreenPicker.left, hudScreenPicker.top, hudScreenPicker.right, hudScreenPicker.bottom, panel);
+        drawProfileButton(canvas, previousHudScreen, L"‹", screen != 0);
+        drawProfileButton(canvas, nextHudScreen, L"›", std::max(0, screen) < static_cast<int>(displays_.size()));
+        canvas.text(441, 20, L"Écran du HUD", 11, muted, false, true);
+        const auto label = screen < 0 ? L"Écran déconnecté" : (screen == 0 ? L"Placement libre" : displays_[screen - 1].label);
+        canvas.text(441, 36, label, 12, white, true, true);
         const auto profiles = availableProfiles();
         const int lastPage = lastProfilePage(profiles);
         const int page = std::clamp(profilePage_, 0, lastPage);
@@ -2718,13 +2864,14 @@ class Hud {
     }
 
     void drawDelta(const Canvas& canvas, const Frame* frame, const std::array<Sector, 3>& cards,
-                   bool showLive, bool freshSectorsOnly, Seconds delta, Seconds referenceTime) const {
+                   bool showLive, bool freshSectorsOnly, Seconds delta, Seconds referenceTime, bool estimated = false) const {
         const int w = widgets_[1].width;
         const auto layout = deltaLayout(frame, cards, showLive, freshSectorsOnly);
         if (showLive) {
             const auto color = !delta || *delta == 0 ? deltaColors_[Text] : (*delta < 0 ? deltaColors_[Gain] : deltaColors_[Loss]);
             const auto& deltaFont = timingFonts_[DeltaFont];
-            canvas.text(w / 2, layout.deltaY, timeText(delta, true), deltaFont.size, color, true, true, true,
+            const auto text = (estimated && delta ? L"≈ " : L"") + timeText(delta, true);
+            canvas.text(w / 2, layout.deltaY, text, deltaFont.size, color, true, true, true,
                         fontFamilies[deltaFont.family], w - 6);
             const double center = w / 2.0;
             canvas.rect(0, layout.barBottom - 2, w, layout.barBottom, deltaColors_[Track]);
@@ -3090,10 +3237,13 @@ class Hud {
         constexpr int barTop = 29, barBottom = verticalPedalHeight - 5;
         constexpr COLORREF pedalBackground = RGB(13, 16, 20);
         const std::array levels{pedals.throttle, pedals.brake, pedals.clutch};
+        // Settings store colors in throttle, brake, clutch order. Display pedals in their physical order.
+        constexpr std::array pedalOrder{2, 1, 0};
         for (int i = 0; i < static_cast<int>(levels.size()); ++i) {
-            const double fill = levels[i].value_or(0.f);
-            const auto text = levels[i] ? std::to_wstring(std::lround(fill * 100)) : L"—";
-            const auto color = pedalInputColors_[i] == transparentKey ? RGB(1, 0, 2) : pedalInputColors_[i];
+            const auto pedal = pedalOrder[i];
+            const double fill = levels[pedal].value_or(0.f);
+            const auto text = levels[pedal] ? std::to_wstring(std::lround(fill * 100)) : L"—";
+            const auto color = pedalInputColors_[pedal] == transparentKey ? RGB(1, 0, 2) : pedalInputColors_[pedal];
             if (displayOptions_[PedalInputsVertical]) {
                 const int x = i * (pedalColumnWidth + pedalRowGap);
                 canvas.rect(x, 0, x + pedalColumnWidth, verticalPedalHeight, pedalBackground);
@@ -3176,8 +3326,8 @@ class Hud {
             drawEditor(canvas);
         } else if (widget.kind == Kind::Notice) {
             canvas.text(w / 2, h / 2,
-                        noticeMessage_ ? noticeMessage_ : (edit_ ? L"Widgets déverrouillés · Glisser avec le clic gauche"
-                                                               : L"Widgets verrouillés · Ctrl + Maj + Alt + L"),
+                        edit_ ? L"Widgets déverrouillés · Glisser avec le clic gauche"
+                              : L"Widgets verrouillés · Ctrl + Maj + Alt + L",
                         17, white, true, true, false, L"Segoe UI", w - 24);
         } else if (widget.kind == Kind::Best) {
             drawLapTime(canvas, L"MEILLEUR TOUR PERSONNEL", sessionPersonalBest_);
@@ -3212,7 +3362,7 @@ class Hud {
         } else {
             const auto referenceTime = compareLastLap_ ? lastLapComparison_.lapTime : (frame_ ? frame_->personalBest : Seconds{});
             drawDelta(canvas, frame_ ? &*frame_ : nullptr, cards_, liveDeltaVisible(), displayedTiming().firstLapAfterReset(),
-                      deltaForDisplay(), referenceTime);
+                      deltaForDisplay(), referenceTime, compareLastLap_ && lastLapComparison_.estimated);
         }
         if (solid) {
             BitBlt(target, 0, 0, client.right, client.bottom, buffer, 0, 0, SRCCOPY);
@@ -3426,12 +3576,10 @@ class Hud {
             widget.dragging = false;
             return 0;
         case WM_DISPLAYCHANGE:
-            if (widget.kind == Kind::Customize) {
-                if (IsWindowVisible(widget.window)) showCustomizeButton();
-            } else if (widget.kind == Kind::Editor) {
-                if (customizeOpen_) showEditor();
-            } else {
-                place(widget);
+            if (widget.kind == Kind::Best) {
+                displays_ = hudDisplays::enumerate();
+                alignLayoutToScreenMode();
+                updateDisplayPlacement();
             }
             return 0;
         }
@@ -3456,8 +3604,15 @@ public:
     explicit Hud(bool demo) : demo_(demo), standaloneDemo_(demo), edit_(demo) {}
 
     int run(HINSTANCE instance) {
-        for (auto& widget : widgets_) setDefaultPosition(widget);
         initializeProfiles();
+        displays_ = hudDisplays::enumerate();
+        if (!profileDirectory_.empty()) {
+            if (const auto preference = profileFile::read(profileDirectory_ / L"hud-display.json")) {
+                if (const auto device = preference->text("device")) hudScreenDevice_ = *device;
+            }
+        }
+        if (const auto display = outputDisplay()) layoutScreen_ = display->work;
+        for (auto& widget : widgets_) setDefaultPosition(widget);
         timingLog_.open(profileDirectory_);
         const auto& [major, minor, patch] = updater::currentVersion;
         timingLog_.write("start version=" + std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch));
