@@ -90,7 +90,7 @@ public:
         }
         const bool crossed = frame.lap > lap_ && lap_ >= 0;
         const bool atLine = frame.fuel.progress && *frame.fuel.progress < 0.08f;
-        if (crossed && frame.fuel.lastLapValid && frame.previousLap) remember(pace_, *frame.previousLap);
+        if (crossed && frame.lastLapValid && frame.previousLap) remember(pace_, *frame.previousLap);
         fuel_.update(frame.fuel.fuel.remaining, crossed, atLine, 0.15f);
         energy_.update(frame.fuel.energy.remaining, crossed, atLine, 0.6f);
         lap_ = frame.lap;

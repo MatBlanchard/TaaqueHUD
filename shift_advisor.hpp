@@ -13,8 +13,7 @@ public:
         power_ = {};
     }
 
-    // Accept stable, engaged, full-throttle samples. The caller can reject braking,
-    // clutch use, traction-control interventions and incoherent driven-wheel speeds.
+    // Samples must be taken on a stable gear at full throttle.
     void observe(int gear, float engineRpm, float drivenWheelAngularSpeedRadPerSec,
                  float engineTorqueNm, float throttle) {
         if (gear < 1 || gear > gearCount || !(engineRpm >= minRpm && engineRpm < maxRpm) ||
@@ -45,8 +44,7 @@ public:
         const float rpmRatio = nextRatio / currentRatio;
         if (!(rpmRatio >= 0.35f && rpmRatio <= 0.985f)) return {};
 
-        // At the same driven-wheel speed, comparing engine powers is equivalent
-        // to comparing wheel torques under the same drivetrain efficiency.
+        // Use the two gear ratios to compare engine power at the same road speed.
         constexpr float step = 100.f;
         constexpr float evidence = 0.012f;
         bool clearlyAhead = false;
@@ -74,7 +72,6 @@ public:
                     const float fraction = previousAdvantage / (previousAdvantage - advantage);
                     crossing = rpm - step + step * fraction;
                 }
-                // Require two supporting points on the new side to reject a local dip.
                 if (crossing && advantage <= -evidence && ++below >= 2) return crossing;
             }
             previousAdvantage = advantage;

@@ -3,8 +3,18 @@
 #define NOMINMAX
 #include "raceroom.hpp"
 #include "fuel.hpp"
+#include "lap_counters.hpp"
+#include "last_lap_delta.hpp"
+#include "profile_dialogs.hpp"
+#include "profile_file.hpp"
+#include "radar_sounds.hpp"
+#include "relative.hpp"
+#include "relative_class_logos.hpp"
+#include "relative_classes.hpp"
 #include "shift_advisor.hpp"
+#include "timing_log.hpp"
 #include "updater.hpp"
+#include "wheel_buttons.hpp"
 #include <windowsx.h>
 #include <shellapi.h>
 #include <dwmapi.h>
@@ -12,9 +22,13 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <limits>
 #include <locale>
-#include <regex>
+#include <sstream>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 namespace {
 constexpr COLORREF background = RGB(17, 25, 36);
@@ -28,46 +42,189 @@ constexpr int exitKey = 2;
 constexpr int appIconResource = 101;
 constexpr UINT trayIconId = 1;
 constexpr UINT trayMessage = WM_APP + 1;
+constexpr UINT openProfilesMessage = WM_APP + 2;
+constexpr wchar_t hudWindowClass[] = L"TaaqueHudWidget";
 constexpr UINT trayExit = 1;
-constexpr UINT trayNewProfile = 100;
-constexpr UINT trayProfileBase = 200;
+constexpr UINT trayLogs = 3;
 constexpr int profileLimit = 24;
+constexpr RECT profilePageButton{323, 9, 492, 49};
+constexpr RECT newProfileButton{252, 65, 393, 99};
+constexpr RECT copyProfileButton{404, 65, 589, 99};
+constexpr RECT importProfileButton{600, 65, 734, 99};
+constexpr RECT previousProfilePageButton{564, 414, 604, 448};
+constexpr RECT nextProfilePageButton{694, 414, 734, 448};
+constexpr RECT testModeButton{541, 474, 722, 515};
+constexpr RECT bindDeltaKeyButton{188, 425, 304, 455};
+constexpr RECT clearDeltaKeyButton{188, 461, 304, 487};
+constexpr RECT radarSoundSelector{456, 107, 736, 141};
+constexpr RECT radarSoundPreviewButton{456, 153, 736, 188};
+constexpr int radarSoundRowHeight = 22;
+constexpr int radarMinVolumeY = 236, radarMaxVolumeY = 298;
+constexpr int radarQuietestDb = -60, radarLoudestDb = -6;
+constexpr int defaultRadarMinDb = -40, defaultRadarMaxDb = -21;
+constexpr int profilesPerPage = 8;
 
-enum class Kind { Best, Delta, Motec, Tires, PedalGraph, Fuel, General, Radar, StartLights, RaceInfo, Notice, Customize, Editor };
+bool keyDown(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
+
+bool supportedDeltaKey(int key) {
+    return (key >= '0' && key <= '9') || (key >= 'A' && key <= 'Z') ||
+           (key >= VK_NUMPAD0 && key <= VK_DIVIDE) || (key >= VK_F1 && key <= VK_F24) ||
+           (key >= VK_PRIOR && key <= VK_DOWN) || key == VK_INSERT || key == VK_DELETE || key == VK_SPACE;
+}
+
+std::wstring deltaKeyName(int key) {
+    if (key >= VK_F1 && key <= VK_F24) return L"F" + std::to_wstring(key - VK_F1 + 1);
+    const UINT scan = MapVirtualKeyW(static_cast<UINT>(key), MAPVK_VK_TO_VSC_EX);
+    const LONG scanFlags = static_cast<LONG>(((scan & 0xff) << 16) | ((scan >> 8) == 0xe0 ? 1UL << 24 : 0));
+    wchar_t text[64]{};
+    if (GetKeyNameTextW(scanFlags, text, static_cast<int>(std::size(text)))) return text;
+    if (key >= '0' && key <= 'Z') return std::wstring(1, static_cast<wchar_t>(key));
+    return L"Touche " + std::to_wstring(key);
+}
+
+bool validWheelId(const std::wstring& id) {
+    GUID guid{};
+    return id.size() == 38 && id.front() == L'{' && id.back() == L'}' && SUCCEEDED(CLSIDFromString(id.c_str(), &guid));
+}
+
+constexpr RECT radarSoundRow(int index) {
+    const int y = radarSoundSelector.bottom + 2 + index * radarSoundRowHeight;
+    return {radarSoundSelector.left, y, radarSoundSelector.right, y + radarSoundRowHeight};
+}
+static_assert(radarSoundRow(static_cast<int>(radarSounds::names.size()) - 1).bottom <= 531);
+
+constexpr RECT profileRow(int position) {
+    const int y = 108 + position * 37;
+    return {26, y, 734, y + 34};
+}
+
+enum class Kind { Best, Delta, Motec, Tires, PedalGraph, Fuel, General, Radar, StartLights, RaceInfo,
+                  PedalInputs, LastLap, Relative, Damage, Notice, Customize, Editor };
+enum class RaceExposure { NotDriving, Demo, WindowUnavailable, Desktop, Covered, Uncovered };
+constexpr std::array raceExposureNames{"not_driving", "demo", "window_unavailable", "desktop", "covered", "uncovered"};
+constexpr std::array lapResetNames{"", "garage_or_session_start", "attach_before_timing", "session_changed",
+                                   "lap_counter_jump", "simulation_clock_rewind", "car_repositioned", "lap_clock_rewind"};
+
+bool restartsStint(LapReset reason) {
+    return reason == LapReset::CarRepositioned || reason == LapReset::ClockRewind ||
+           reason == LapReset::SimulationRewind;
+}
 
 bool isWidget(Kind kind) {
     return kind == Kind::Best || kind == Kind::Delta || kind == Kind::Motec ||
            kind == Kind::Tires || kind == Kind::PedalGraph || kind == Kind::Fuel || kind == Kind::General ||
-           kind == Kind::Radar || kind == Kind::StartLights || kind == Kind::RaceInfo;
+           kind == Kind::Radar || kind == Kind::StartLights || kind == Kind::RaceInfo ||
+           kind == Kind::PedalInputs || kind == Kind::LastLap || kind == Kind::Relative || kind == Kind::Damage;
 }
 
 enum DisplayOption { ShowBest, ShowDelta, ShowSectors, ShowEstimate, ShowLast, ShowMotec, ShowTires,
-                     TimedSectorsOnly, ShowPedals, ShowFuel, ShowGeneral, ShowRadar, ShowStartLights, RadarSound,
-                     RadarRound, RadarHideEmpty, KeepInvalidDelta, ShowRaceInfo, OptionCount };
+                     TimedSectorsOnly, ShowTelemetry, ShowFuel, ShowGeneral, ShowRadar, ShowStartLights, RadarSound,
+                     RadarRound, RadarHideEmpty, KeepInvalidDelta, ShowRaceInfo, ShowPedalInputs, ShowLastLapWidget,
+                     PedalInputsVertical, ShowRelative, ShowDamage, OptionCount };
 constexpr std::array<bool, OptionCount> defaultDisplayOptions{true, true, true, true, true, true, true, false,
-                                                               true, true, true, true, true, true, false, false, false, true};
+                                                               true, true, true, true, true, true, false, false, true, true,
+                                                               true, true, false, true, true};
 constexpr std::array radarOptions{RadarSound, RadarRound, RadarHideEmpty};
-constexpr std::array widgetOptions{ShowBest, ShowDelta, ShowMotec, ShowTires, ShowPedals, ShowFuel, ShowGeneral,
-                                   ShowRadar, ShowStartLights, ShowRaceInfo};
+constexpr std::array widgetOptions{ShowBest, ShowDelta, ShowMotec, ShowTires, ShowTelemetry, ShowFuel, ShowGeneral,
+                                   ShowRadar, ShowStartLights, ShowRaceInfo, ShowPedalInputs, ShowLastLapWidget,
+                                   ShowRelative, ShowDamage};
 constexpr std::array deltaOptions{ShowDelta, ShowSectors, TimedSectorsOnly, ShowEstimate, ShowLast, KeepInvalidDelta};
 constexpr int deltaOptionTop = 104, deltaOptionHeight = 24;
-constexpr int editorTabHeight = 40;
-constexpr std::array editorTabs{1, 0, 2, 3, 4, 5, 6, 7, 8, 9};
-constexpr std::array editorLabels{L"Barre delta", L"Meilleur tour", L"MoTeC", L"Pneus", L"Pédales", L"Carburant", L"Informations",
-                                  L"Radar", L"Feux de départ", L"Info de course"};
+constexpr int widgetOptionTop = 105, widgetOptionHeight = 32;
+constexpr int editorTabHeight = 27;
+constexpr int relativeWidgetIndex = 12, damageWidgetIndex = 13;
+constexpr std::array editorTabs{1, 0, 11, 2, 3, 10, 4, 5, 6, 7, relativeWidgetIndex, 8, 9, damageWidgetIndex};
+constexpr std::array editorLabels{L"Barre delta", L"Meilleur tour", L"Dernier tour", L"MoTeC", L"Pneus", L"Pédales",
+                                  L"Télémétrie", L"Carburant", L"Informations", L"Radar", L"Relatif", L"Feux de départ",
+                                  L"Info de course", L"Dégâts"};
 constexpr std::array optionNames{"showBest", "showDelta", "showSectors", "showEstimate", "showLast", "showMotec", "showTires",
                                  "timedSectorsOnly", "showPedals", "showFuel", "showGeneral", "showRadar", "showStartLights",
-                                 "radarSound", "radarRound", "radarHideEmpty", "keepInvalidDelta", "showRaceInfo"};
+                                 "radarSound", "radarRound", "radarHideEmpty", "keepInvalidDelta", "showRaceInfo",
+                                 "showPedalInputs", "showLastLapWidget", "pedalInputsVertical", "showRelative", "showDamage"};
 constexpr std::array optionLabels{
-    L"Meilleur tour de la session", L"Widget delta", L"Secteurs", L"Temps au tour estimé", L"Dernier tour", L"Widget MoTeC",
-    L"Widget pneus", L"Secteurs chronométrés seulement", L"Graphique des pédales", L"Tableau de carburant",
+    L"Meilleur tour personnel", L"Widget delta", L"Secteurs", L"Temps au tour estimé", L"Dernier tour", L"Widget MoTeC",
+    L"Widget pneus", L"Secteurs chronométrés seulement", L"Télémétrie des pédales", L"Tableau de carburant",
     L"Informations générales", L"Radar de proximité", L"Feux de départ", L"Bip de proximité",
     L"Radar rond", L"Masquer sans adversaire à portée", L"Garder le delta si le tour est invalide", L"Informations de course",
+    L"Barres des pédales", L"Chrono du dernier tour", L"Barres verticales",
+    L"Écarts en piste", L"Dégâts par élément",
 };
 constexpr int raceInfoWidth = 350, raceInfoHeight = 136;
+constexpr int relativeWidth = 386, relativeHeaderHeight = 28, relativeRowHeight = 24;
+constexpr int defaultRelativeRows = RelativeTracker::defaultRowsPerSide;
+constexpr int maxRelativeRows = RelativeTracker::maxRowsPerSide;
+constexpr int defaultRelativeHeight = relativeHeaderHeight + (2 * defaultRelativeRows + 1) * relativeRowHeight;
+constexpr std::array relativeLimitKeys{"relativeAhead", "relativeBehind"};
+constexpr std::array relativeLimitLabels{L"Pilotes devant", L"Pilotes derrière"};
+constexpr RECT relativeCountButton(int row, bool increase) {
+    const int left = increase ? 404 : 318;
+    const int top = 144 + row * 42;
+    return {left, top, left + 31, top + 32};
+}
+constexpr int damageWidth = 278, damageHeaderHeight = 28, damageRowHeight = 24;
+constexpr int damageHeight = damageHeaderHeight + 4 * damageRowHeight;
+constexpr COLORREF lappedDriverColor = RGB(112, 184, 255);
+const std::array<RelativeRow, 2 * maxRelativeRows + 1> sampleRelative{{
+    {L"Lina Rossi", 1, 1703, false, 18.4f, RelativeLapStatus::LappingPlayer},
+    {L"Noé Richard", 2, 1704, false, 15.7f, RelativeLapStatus::LappingPlayer},
+    {L"Mila Simon", 4, 1710, false, 12.6f},
+    {L"Jules Garcia", 5, 1703, false, 10.1f},
+    {L"Anouk Robert", 6, 1704, false, 8.2f},
+    {L"Axel Leroy", 7, 1703, false, 7.3f},
+    {L"Maé Colin", 8, 1710, false, 6.0f},
+    {L"Camille Laurent", 3, 1703, false, 4.7f, RelativeLapStatus::LappingPlayer},
+    {L"Robin Garnier", 9, 1703, false, 1.8f},
+    {L"Nora Michel", 10, 13129, false, 0.6f, RelativeLapStatus::Normal, false, RelativeClassStatus::Higher},
+    {L"Vous", 11, 1703, true, {}},
+    {L"Alex Morin", 23, 1704, false, -0.5f, RelativeLapStatus::LappedByPlayer},
+    {L"Sacha Moreau", 12, 1703, false, -1.7f},
+    {L"Lou Bernard", 13, 1704, false, -4.1f, RelativeLapStatus::Normal, false, RelativeClassStatus::Lower},
+    {L"Éva Roux", 14, 1710, false, -5.3f},
+    {L"Eliott David", 15, 1703, false, -6.9f},
+    {L"Charlie Petit", 16, 1704, false, -8.0f},
+    {L"Alix Lefèvre", 17, 1703, false, -9.4f},
+    {L"Milo Thomas", 18, 1710, false, -11.2f},
+    {L"Léa Renard", 19, 1703, false, -12.8f},
+    {L"Gabin Martin", 20, 1704, false, -14.1f},
+}};
+const VehicleDamage sampleDamage{0.12f, 0.04f, 0.36f, 0.63f};
+constexpr int pedalGraphWidth = 380, pedalGraphHeight = 122;
+constexpr int pedalInputsWidth = 208, pedalRowHeight = 30, pedalRowGap = 2;
+constexpr int pedalInputsHeight = 3 * pedalRowHeight + 2 * pedalRowGap;
+constexpr int pedalColumnWidth = 34, verticalPedalHeight = 168;
+constexpr int verticalPedalWidth = 3 * pedalColumnWidth + 2 * pedalRowGap;
+constexpr std::array pedalInputColorNames{"pedalInputThrottleColor", "pedalInputBrakeColor", "pedalInputClutchColor"};
+constexpr std::array pedalInputColorLabels{L"Accélérateur", L"Frein", L"Embrayage"};
+constexpr std::array<COLORREF, 3> defaultPedalInputColors{RGB(27, 154, 61), RGB(208, 35, 40), RGB(128, 132, 138)};
+constexpr ULONGLONG tractionNoticeDuration = 5000;
+
+class TractionNotice {
+    std::optional<std::pair<std::array<int, 5>, int>> context_;
+    std::optional<int> level_, percent_;
+    ULONGLONG visibleUntil_ = 0;
+
+public:
+    void update(const Frame& frame, ULONGLONG now) {
+        const auto context = std::make_pair(frame.session, frame.modelId);
+        if (context_ != context) {
+            *this = {};
+            context_ = context;
+        }
+        if (frame.vehicle.traction >= 0) {
+            if (level_ && *level_ != frame.vehicle.traction) visibleUntil_ = now + tractionNoticeDuration;
+            level_ = frame.vehicle.traction;
+        } else if (!level_ && frame.raceInfo.tractionPercent) {
+            const auto percent = static_cast<int>(std::lround(*frame.raceInfo.tractionPercent));
+            if (percent_ && *percent_ != percent) visibleUntil_ = now + tractionNoticeDuration;
+            percent_ = percent;
+        }
+    }
+
+    bool visible(ULONGLONG now) const { return now < visibleUntil_; }
+};
+
 constexpr COLORREF motecBackgroundMarker = RGB(2, 0, 2);
 constexpr int motecOpacitySlider = 10;
-constexpr UINT trayTest = 2;
 enum PedalColor { ThrottleColor, BrakeColor, TractionColor, AbsColor, PedalColorCount };
 constexpr std::array pedalColorNames{"pedalThrottleColor", "pedalBrakeColor", "pedalTractionColor", "pedalAbsColor"};
 constexpr std::array pedalColorLabels{L"Accélérateur", L"Frein", L"Contrôle de traction", L"ABS"};
@@ -90,6 +247,22 @@ enum TireColor { TireCold, TireInRange, TireHot, TireColorCount };
 constexpr std::array tireColorNames{"tireColdColor", "tireInRangeColor", "tireHotColor"};
 constexpr std::array tireColorLabels{L"Froid", L"En plage", L"Chaud"};
 constexpr std::array<COLORREF, TireColorCount> defaultTireColors{RGB(116, 188, 255), green, red};
+enum TireFontRole { TirePressureFont, TireRemainingFont, TireTemperatureFont, TireBrakeFont, TireFontCount };
+struct TireFontOption {
+    const char* key;
+    const wchar_t* label;
+    int minimum, maximum, initial;
+};
+constexpr std::array<TireFontOption, TireFontCount> tireFontOptions{{
+    {"tirePressureFontSize", L"Pression", 11, 20, 17},
+    {"tireRemainingFontSize", L"Pourcentage restant", 9, 15, 12},
+    {"tireTemperatureFontSize", L"Températures des pneus", 8, 14, 10},
+    {"tireBrakeFontSize", L"Températures des freins", 9, 16, 13},
+}};
+constexpr int tiresBaseWidth = 324, tireBaseColumnWidth = 30;
+constexpr int tireFontSliderBase = 12, tireFontRowTop = 110, tireFontRowHeight = 58;
+constexpr int radarMinVolumeSlider = tireFontSliderBase + TireFontCount;
+constexpr int radarMaxVolumeSlider = radarMinVolumeSlider + 1;
 constexpr std::array fontFamilies{L"Segoe UI", L"Consolas", L"Tahoma"};
 enum FontRole { DeltaFont, SectorFont, EstimateFont, LastLapFont, FontRoleCount };
 struct FontOptions {
@@ -106,9 +279,14 @@ constexpr std::array<FontOptions, FontRoleCount> fontOptions{{
 }};
 constexpr int defaultShiftTolerance = 200;
 constexpr int defaultRevLimiterWarning = 200;
+constexpr int defaultRevLimiterFlash = 100;
 constexpr int shiftToleranceSlider = 7;
 constexpr int revLimiterWarningSlider = 8;
+constexpr int revLimiterFlashSlider = 11;
 constexpr int maxShiftOffset = 1500;
+constexpr ULONGLONG motecFlashHalfPeriod = 200;
+constexpr ULONGLONG headlightFlashHalfPeriod = 180;
+constexpr int headlightsOn = 1, headlightsStrobing = 2;
 
 struct TimingFont {
     int family = 0;
@@ -122,10 +300,10 @@ struct DeltaLayout {
 };
 
 const std::array<Tire, 4> sampleTires{{
-    {{68.f, 79.f, 88.f}, 157.4f, 0.08f, 75.f, 100.f, 0.92f, 318.f, 400.f, 790.f},
-    {{108.f, 96.f, 89.f}, 162.8f, 0.13f, 75.f, 100.f, 0.27f, 840.f, 400.f, 790.f},
-    {{73.f, 80.f, 90.f}, 155.6f, 0.06f, 75.f, 100.f, 0.58f, 523.f, 400.f, 790.f},
-    {{103.f, 98.f, 91.f}, 163.1f, 0.19f, 75.f, 100.f, 0.f, 611.f, 400.f, 790.f},
+    {{68.f, 79.f, 88.f}, 157.4f, 0.92f, 75.f, 100.f, 0.92f, 318.f, 400.f, 790.f},
+    {{108.f, 96.f, 89.f}, 162.8f, 0.87f, 75.f, 100.f, 0.27f, 840.f, 400.f, 790.f},
+    {{73.f, 80.f, 90.f}, 155.6f, 0.94f, 75.f, 100.f, 0.58f, 523.f, 400.f, 790.f},
+    {{103.f, 98.f, 91.f}, 163.1f, 0.81f, 75.f, 100.f, 0.f, 611.f, 400.f, 790.f},
 }};
 
 struct Widget {
@@ -146,6 +324,10 @@ std::wstring timeText(Seconds time, bool signedDelta = false) {
     wchar_t buffer[32]{};
     swprintf_s(buffer, L"%ls%lld:%02lld.%03lld", sign, ms / 60000, ms / 1000 % 60, ms % 1000);
     return buffer;
+}
+
+Seconds previousValidLap(const Frame* frame) {
+    return frame && frame->lastLapValid ? frame->previousLap : Seconds{};
 }
 
 class Canvas {
@@ -180,6 +362,21 @@ public:
         const RECT area{pixel(x1 + x_), pixel(y1 + y_), pixel(x2 + x_), pixel(y2 + y_)};
         SetDCBrushColor(dc_, color);
         FillRect(dc_, &area, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    }
+
+    void line(int x1, int y1, int x2, int y2, int thickness, COLORREF color) const {
+        const auto pen = CreatePen(PS_SOLID, std::max(1, pixel(thickness)), color);
+        if (!pen) return;
+        const auto old = SelectObject(dc_, pen);
+        MoveToEx(dc_, pixel(x1 + x_), pixel(y1 + y_), nullptr);
+        LineTo(dc_, pixel(x2 + x_), pixel(y2 + y_));
+        SelectObject(dc_, old);
+        DeleteObject(pen);
+    }
+
+    bool classLogo(const RelativeClassLogos& logos, int classId, int x, int y, int width, int height) const {
+        return logos.draw(dc_, classId, {pixel(x + x_), pixel(y + y_),
+                                        pixel(x + x_ + width), pixel(y + y_ + height)});
     }
 
     void pedalTrace(const std::deque<PedalPoint>& history, std::optional<float> Pedals::* level,
@@ -236,21 +433,20 @@ public:
 
     void text(int x, int y, const std::wstring& value, int size, COLORREF color = muted,
               bool bold = false, bool centered = false, bool outlined = false,
-              const wchar_t* family = L"Segoe UI", int cellWidth = 0) const {
+              const wchar_t* family = L"Segoe UI", int cellWidth = 0, bool ellipsis = false) const {
         x += x_;
         y += y_;
         const auto create = [&](int height) {
+            const DWORD quality = opaque_ ? (outlined ? ANTIALIASED_QUALITY : CLEARTYPE_QUALITY) : NONANTIALIASED_QUALITY;
             return CreateFontW(-height, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL,
-                FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                outlined ? (opaque_ ? ANTIALIASED_QUALITY : NONANTIALIASED_QUALITY) : CLEARTYPE_QUALITY,
-                DEFAULT_PITCH, family);
+                FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, quality, DEFAULT_PITCH, family);
         };
         auto font = create(pixel(size));
         const auto old = SelectObject(dc_, font);
         const int halfWidth = cellWidth ? cellWidth / 2 : 400;
         RECT area{pixel(x), pixel(y - size), pixel(x + halfWidth), pixel(y + size)};
         if (centered) area.left = pixel(x - halfWidth);
-        if (cellWidth) {
+        if (cellWidth && !ellipsis) {
             SIZE measured{};
             const int available = std::max(1L, area.right - area.left - 2);
             if (GetTextExtentPoint32W(dc_, value.c_str(), static_cast<int>(value.size()), &measured) &&
@@ -263,7 +459,8 @@ public:
                 }
             }
         }
-        const UINT flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | (centered ? DT_CENTER : DT_LEFT);
+        const UINT flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | (centered ? DT_CENTER : DT_LEFT) |
+                           (ellipsis ? DT_END_ELLIPSIS : 0);
         if (outlined) {
             SetTextColor(dc_, RGB(12, 16, 20));
             const int stroke = std::max(1, pixel(1));
@@ -285,20 +482,29 @@ class Hud {
         {Kind::Best, "best", 40, 65, 238, 91},
         {Kind::Delta, "delta", 0, 0, 300, 105},
         {Kind::Motec, "motec", 0, 0, 216, 140},
-        {Kind::Tires, "tires", 40, 0, 324, 148},
-        {Kind::PedalGraph, "pedals", 0, 0, 380, 122},
+        {Kind::Tires, "tires", 40, 0, tiresBaseWidth, 148},
+        {Kind::PedalGraph, "pedals", 0, 0, pedalGraphWidth, pedalGraphHeight},
         {Kind::Fuel, "fuel", 0, 0, 552, 112},
         {Kind::General, "general", 0, 0, 324, 128},
         {Kind::Radar, "radar", 0, 0, 144, 194},
         {Kind::StartLights, "startLights", 0, 0, 292, 54},
         {Kind::RaceInfo, "raceInfo", 0, 0, raceInfoWidth, raceInfoHeight},
+        {Kind::PedalInputs, "pedalInputs", 0, 0, pedalInputsWidth, pedalInputsHeight},
+        {Kind::LastLap, "lastLap", 40, 168, 238, 72},
+        {Kind::Relative, "relative", 40, 250, relativeWidth, defaultRelativeHeight},
+        {Kind::Damage, "damage", 0, 65, damageWidth, damageHeight},
     }};
-    bool demo_;
+    bool demo_, standaloneDemo_;
     int previousStartLights_ = -1;
-    int observedLap_ = -1, observedPitStops_ = -1, stintStart_ = 0;
-    bool pitServiceSeen_ = false;
-    std::optional<std::array<int, 5>> stintSession_;
-    ULONGLONG greenUntil_ = 0, nextRadarBeep_ = 0;
+    LapCounters lapCounters_, demoLapCounters_;
+    ULONGLONG greenUntil_ = 0;
+    radarSounds::Loop radarLoop_;
+    ULONGLONG radarPreviewUntil_ = 0;
+    int radarTone_ = 0;
+    int radarMinDb_ = defaultRadarMinDb, radarMaxDb_ = defaultRadarMaxDb;
+    bool radarSoundMenuOpen_ = false;
+    std::optional<ULONGLONG> headlightFlashStarted_;
+    TractionNotice tractionNotice_;
     bool editMotecBackground_ = false;
     int motecBackgroundOpacity_ = 0;
     std::array<COLORREF, 1> motecBackgroundColor_{background};
@@ -307,11 +513,18 @@ class Hud {
     HWND raceWindow_ = nullptr;
     DWORD racePid_ = 0;
     ULONGLONG nextRaceWindowSearch_ = 0;
+    HWND coveringWindow_ = nullptr, lastLoggedCoveringWindow_ = nullptr;
+    SIZE coveringSize_{};
     bool editChordDown_ = false;
     Widget notice_{Kind::Notice, "", 0, 0, 520, 54};
     Widget customize_{Kind::Customize, "", 0, 0, 220, 40};
     Widget editor_{Kind::Editor, "", 0, 0, 760, 545};
     bool customizeOpen_ = false;
+    bool desktopEditor_ = false;
+    bool profilePageOpen_ = true, profileDialogOpen_ = false;
+    int profilePage_ = 0;
+    const wchar_t* profileMessage_ = nullptr;
+    bool profileError_ = false;
     int editedWidget_ = 1;
     int selectedColor_ = Gain;
     int editorSlider_ = -1;
@@ -321,32 +534,55 @@ class Hud {
     bool editMotecColors_ = false;
     int selectedMotecColor_ = MotecNormal;
     int selectedTireColor_ = TireCold;
+    bool editTireFonts_ = false;
+    int selectedPedalInputColor_ = 0;
     int shiftTolerance_ = defaultShiftTolerance;
     int revLimiterWarning_ = defaultRevLimiterWarning;
+    int revLimiterFlash_ = defaultRevLimiterFlash;
+    bool motecFlashOn_ = true;
     ShiftAdvisor shiftAdvisor_;
-    std::optional<std::pair<std::array<int, 5>, int>> shiftContext_;
+    std::optional<std::tuple<std::array<int, 5>, int, int>> shiftContext_;
     int lastShiftTick_ = -1, lastShiftGear_ = -1, gearSinceTick_ = -1;
     std::array<bool, OptionCount> displayOptions_ = defaultDisplayOptions;
     std::deque<PedalPoint> pedalHistory_;
     FuelTracker fuelTracker_;
     FuelDisplay fuelDisplay_;
+    RelativeTracker relativeTracker_;
+    RelativeDisplay relativeDisplay_;
+    RelativeClassLogos relativeClassLogos_;
+    std::array<int, 2> relativeLimits_{defaultRelativeRows, defaultRelativeRows};
     int pedalSeconds_ = defaultPedalSeconds;
     int selectedPedalColor_ = ThrottleColor;
     std::array<COLORREF, PedalColorCount> pedalColors_ = defaultPedalColors;
+    std::array<COLORREF, 3> pedalInputColors_ = defaultPedalInputColors;
     std::optional<std::array<int, 5>> pedalSession_;
     std::array<COLORREF, ColorCount> deltaColors_ = defaultColors;
     std::array<COLORREF, MotecColorCount> motecColors_ = defaultMotecColors;
     std::array<COLORREF, TireColorCount> tireColors_ = defaultTireColors;
+    std::array<int, TireFontCount> tireFontSizes_{tireFontOptions[TirePressureFont].initial, tireFontOptions[TireRemainingFont].initial,
+        tireFontOptions[TireTemperatureFont].initial, tireFontOptions[TireBrakeFont].initial};
     std::array<TimingFont, FontRoleCount> timingFonts_{{{0, 27}, {0, 14}, {0, 14}, {0, 14}}};
     ULONGLONG noticeUntil_ = 0;
+    const wchar_t* noticeMessage_ = nullptr;
+    int deltaSwitchKey_ = 0;
+    WheelButtons wheelButtons_;
+    std::optional<WheelButton> deltaWheelButton_;
+    bool deltaSwitchDown_ = false, capturingDeltaKey_ = false, compareLastLap_ = false;
+    std::array<bool, 256> deltaCaptureKeys_{};
     ULONGLONG started_ = GetTickCount64();
-    std::filesystem::path layout_;
     std::filesystem::path profileDirectory_;
-    int activeProfile_ = 1;
+    std::array<std::wstring, profileLimit + 1> profileNames_;
+    int activeProfile_ = 0;
     SharedMemory source_;
-    Sectors sectors_;
-    LapDelta lapDelta_;
+    LapTiming timing_, demoTiming_;
+    LastLapDelta lastLapTracker_;
+    LastLapComparison lastLapComparison_;
+    TimingLog timingLog_;
+    std::optional<std::array<int, 23>> lastTimingLogState_;
+    ULONGLONG nextTimingLogSample_ = 0;
+    bool sourceTimingReset_ = false;
     std::optional<Frame> frame_;
+    Seconds sessionPersonalBest_;
     std::array<Sector, 3> cards_{};
     std::wstring status_;
     HICON appIcon_ = nullptr;
@@ -377,27 +613,9 @@ class Hud {
     void showTrayMenu(POINT anchor) {
         const auto menu = CreatePopupMenu();
         if (!menu) return;
-        if (!profileDirectory_.empty()) {
-            if (const auto profiles = CreatePopupMenu()) {
-                int next = 0;
-                for (int id = 1; id <= profileLimit; ++id) {
-                    if (id != 1 && !profileExists(id)) {
-                        if (!next) next = id;
-                        continue;
-                    }
-                    const auto label = id == 1 ? std::wstring(L"Profil par défaut") : L"Profil " + std::to_wstring(id);
-                    AppendMenuW(profiles, MF_STRING | (id == activeProfile_ ? MF_CHECKED : MF_UNCHECKED),
-                                trayProfileBase + id, label.c_str());
-                }
-                AppendMenuW(profiles, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(profiles, MF_STRING | (next ? MF_ENABLED : MF_GRAYED), trayNewProfile,
-                            L"Nouveau profil (copier le profil actif)");
-                if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(profiles), L"&Profils")) {
-                    DestroyMenu(profiles);
-                }
-            }
+        if (!timingLog_.path().empty()) {
+            AppendMenuW(menu, MF_STRING, trayLogs, L"Ouvrir le dossier des &journaux");
         }
-        AppendMenuW(menu, MF_STRING | (demo_ ? MF_CHECKED : MF_UNCHECKED), trayTest, L"Mode &test");
         AppendMenuW(menu, MF_STRING, trayExit, L"&Quitter Taaque HUD");
         const auto owner = widgets_.front().window;
         SetForegroundWindow(owner);
@@ -406,31 +624,28 @@ class Hud {
         DestroyMenu(menu);
         PostMessageW(owner, WM_NULL, 0, 0);
         if (command == trayExit) PostQuitMessage(0);
-        if (command == trayNewProfile) {
-            for (int id = 2; id <= profileLimit; ++id) {
-                if (!profileExists(id)) {
-                    selectProfile(id, true);
-                    break;
-                }
-            }
-        } else if (command > trayProfileBase && command <= trayProfileBase + profileLimit) {
-            selectProfile(static_cast<int>(command - trayProfileBase), false);
+        if (command == trayLogs) {
+            ShellExecuteW(owner, L"open", timingLog_.path().parent_path().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
-        if (command == trayTest) {
-            demo_ = !demo_;
-            edit_ = demo_;
-            closeEditor();
-            for (auto& widget : widgets_) applyMode(widget);
-            started_ = GetTickCount64();
-            pedalHistory_.clear();
-            fuelTracker_ = {};
-            sectors_ = {};
-            lapDelta_ = {};
-            stintSession_.reset();
-            previousStartLights_ = -1;
-            greenUntil_ = nextRadarBeep_ = 0;
-            tick();
-        }
+    }
+
+    void toggleTestMode() {
+        demo_ = !demo_;
+        standaloneDemo_ = false;
+        relativeTracker_.reset();
+        started_ = GetTickCount64();
+        pedalHistory_.clear();
+        fuelTracker_ = {};
+        demoTiming_ = {};
+        demoLapCounters_ = {};
+        tractionNotice_ = {};
+        previousStartLights_ = -1;
+        greenUntil_ = 0;
+        radarPreviewUntil_ = 0;
+        radarLoop_.stop();
+        headlightFlashStarted_.reset();
+        tick();
+        if (customizeOpen_) showEditor();
     }
 
     std::filesystem::path profilePath(int id) const {
@@ -443,40 +658,95 @@ class Hud {
         return std::filesystem::is_regular_file(profilePath(id), error);
     }
 
+    std::vector<int> availableProfiles() const {
+        std::vector<int> profiles;
+        if (profileDirectory_.empty()) return profiles;
+        for (int id = 1; id <= profileLimit; ++id) {
+            if (profileExists(id)) profiles.push_back(id);
+        }
+        return profiles;
+    }
+
+    int nextProfileId(const std::vector<int>& profiles) const {
+        if (profileDirectory_.empty()) return 0;
+        for (int id = 1; id <= profileLimit; ++id) {
+            if (!std::binary_search(profiles.begin(), profiles.end(), id)) return id;
+        }
+        return 0;
+    }
+
+    static int lastProfilePage(const std::vector<int>& profiles) {
+        return std::max(0, static_cast<int>(profiles.size()) - 1) / profilesPerPage;
+    }
+
+    static std::wstring defaultProfileName(int id) {
+        return id == 1 ? L"Par défaut" : L"Profil " + std::to_wstring(id);
+    }
+
+    std::wstring profileName(int id) const {
+        return profileNames_[id].empty() ? defaultProfileName(id) : profileNames_[id];
+    }
+
+    void showActiveProfilePage() {
+        const auto profiles = availableProfiles();
+        const auto active = std::find(profiles.begin(), profiles.end(), activeProfile_);
+        profilePage_ = active == profiles.end() ? 0 : static_cast<int>(active - profiles.begin()) / profilesPerPage;
+    }
+
     void initializeProfiles() {
         wchar_t local[MAX_PATH]{};
         const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
         if (!length || length >= MAX_PATH) return;
         profileDirectory_ = std::filesystem::path(local) / L"Taaque HUD";
+        const auto profiles = availableProfiles();
+        if (profiles.empty()) return;
+        activeProfile_ = profiles.front();
         std::ifstream selected(profileDirectory_ / L"active-profile.txt");
         int id{};
-        if ((selected >> id) && id >= 2 && id <= profileLimit && profileExists(id)) activeProfile_ = id;
-        layout_ = profilePath(activeProfile_);
+        if ((selected >> id) && std::binary_search(profiles.begin(), profiles.end(), id)) activeProfile_ = id;
+        for (int profile : profiles) {
+            if (const auto layout = profileFile::read(profilePath(profile)); layout && layout->name) {
+                profileNames_[profile] = *layout->name;
+            }
+        }
+    }
+
+    static bool writeProfileFile(const std::filesystem::path& path, const std::string& content, bool replace) {
+        auto temporary = path;
+        temporary += L".taaque-" + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+        const auto file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        const auto size = static_cast<DWORD>(content.size());
+        const bool saved = WriteFile(file, content.data(), size, &written, nullptr) && written == size;
+        CloseHandle(file);
+        const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+        if (saved && MoveFileExW(temporary.c_str(), path.c_str(), flags)) return true;
+        DeleteFileW(temporary.c_str());
+        return false;
     }
 
     bool saveActiveProfile(int id) const {
-        std::error_code error;
-        std::filesystem::create_directories(profileDirectory_, error);
-        const auto temp = profileDirectory_ / L"active-profile.tmp";
-        std::ofstream output(temp);
-        output << id << '\n';
-        output.close();
-        const auto target = profileDirectory_ / L"active-profile.txt";
-        return output && MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
+        return writeProfileFile(profileDirectory_ / L"active-profile.txt", std::to_string(id) + '\n', true);
     }
 
-    void selectProfile(int id, bool create) {
-        if (profileDirectory_.empty() || id < 1 || id > profileLimit || id == activeProfile_ ||
-            (create ? profileExists(id) : id != 1 && !profileExists(id))) return;
-        closeEditor();
-        if (!saveLayout()) return;
-        const auto previous = layout_;
-        layout_ = profilePath(id);
-        if ((create && !saveLayout()) || !saveActiveProfile(id)) {
-            layout_ = previous;
-            return;
+    bool selectProfile(int id, bool create) {
+        if (profileDirectory_.empty() || id < 1 || id > profileLimit || id == activeProfile_) return false;
+        if (create && (activeProfile_ == 0 || profileExists(id))) return false;
+        const auto path = profilePath(id);
+        const auto target = create ? std::optional<profileFile::Layout>{} : profileFile::read(path);
+        if (!create && !target) return false;
+        if (!saveLayout()) return false;
+        if (create && !writeProfileFile(path, serializeLayout(defaultProfileName(id)), false)) return false;
+        if (!saveActiveProfile(id)) {
+            if (create) DeleteFileW(path.c_str());
+            return false;
         }
         activeProfile_ = id;
+        compareLastLap_ = false;
+        capturingDeltaKey_ = false;
+        profileNames_[id] = target && target->name ? *target->name : L"";
         if (!create) {
             displayOptions_ = defaultDisplayOptions;
             deltaColors_ = defaultColors;
@@ -484,32 +754,52 @@ class Hud {
             motecBackgroundColor_[0] = background;
             tireColors_ = defaultTireColors;
             pedalColors_ = defaultPedalColors;
+            pedalInputColors_ = defaultPedalInputColors;
             for (auto& widget : widgets_) {
                 widget.scale = widget.verticalScale = 1.0;
                 setDefaultPosition(widget);
             }
-            readLayout();
-            widgets_[1].height = deltaLayout(cards_).height;
+            applyLayout(*target);
+            widgets_[1].height = currentDeltaLayout().height;
             for (auto& widget : widgets_) place(widget, false);
         }
         tick();
+        if (customizeOpen_) showEditor();
+        return true;
     }
 
-    void readLayout() {
-        std::ifstream file(layout_);
-        const std::string content{std::istreambuf_iterator<char>(file), {}};
+    bool createDefaultProfile(int id, const std::wstring& name) {
+        const auto quoted = profileFile::quoteName(name);
+        if (!quoted || profileDirectory_.empty() || id < 1 || id > profileLimit || profileExists(id)) return false;
+        std::error_code error;
+        std::filesystem::create_directories(profileDirectory_, error);
+        if (error) return false;
+        const auto path = profilePath(id);
+        if (!writeProfileFile(path, "{\n  \"profileName\": " + *quoted + "\n}\n", false)) return false;
+        if (selectProfile(id, false)) return true;
+        DeleteFileW(path.c_str());
+        return false;
+    }
+
+    static bool validPlacement(const std::vector<double>* values) {
+        if (!values || (values->size() != 3 && values->size() != 4)) return false;
+        const auto coordinate = [](double value) {
+            return value >= std::numeric_limits<int>::min() && value <= std::numeric_limits<int>::max() &&
+                   std::trunc(value) == value;
+        };
+        return coordinate((*values)[0]) && coordinate((*values)[1]) &&
+               std::all_of(values->begin() + 2, values->end(), [](double scale) { return scale >= 0.65 && scale <= 2.5; });
+    }
+
+    void applyLayout(const profileFile::Layout& layout) {
         for (std::size_t i = 0; i < displayOptions_.size(); ++i) {
-            const std::regex field(std::string("\"") + optionNames[i] + R"("\s*:\s*(true|false))");
-            std::smatch match;
-            if (std::regex_search(content, match, field)) displayOptions_[i] = match[1] == "true";
+            displayOptions_[i] = layout.option(optionNames[i]).value_or(defaultDisplayOptions[i]);
         }
-        const auto readColors = [&content](const auto& names, auto& colors) {
+        const auto readColors = [&layout](const auto& names, auto& colors) {
             for (std::size_t i = 0; i < colors.size(); ++i) {
-                const std::regex field(std::string("\"") + names[i] + R"("\s*:\s*(\d{1,8})\b)");
-                std::smatch match;
-                if (std::regex_search(content, match, field)) {
-                    const auto value = std::stoul(match[1]);
-                    if (value <= 0xffffff) colors[i] = value;
+                const auto value = layout.number(names[i]);
+                if (value && *value >= 0 && *value <= 0xffffff && std::trunc(*value) == *value) {
+                    colors[i] = static_cast<COLORREF>(*value);
                 }
             }
         };
@@ -518,54 +808,67 @@ class Hud {
         readColors(motecBackgroundNames, motecBackgroundColor_);
         readColors(tireColorNames, tireColors_);
         readColors(pedalColorNames, pedalColors_);
-        const auto readInteger = [&content](const char* field, int fallback, int minimum, int maximum) {
-            const std::regex pattern(std::string("\"") + field + R"("\s*:\s*(\d{1,4})\b)");
-            std::smatch match;
-            if (!std::regex_search(content, match, pattern)) return fallback;
-            const int value = std::stoi(match[1]);
-            return value >= minimum && value <= maximum ? value : fallback;
+        readColors(pedalInputColorNames, pedalInputColors_);
+        const auto readInteger = [&layout](const char* field, int fallback, int minimum, int maximum) {
+            const auto value = layout.number(field);
+            return value && *value >= minimum && *value <= maximum && std::trunc(*value) == *value
+                ? static_cast<int>(*value) : fallback;
         };
         for (std::size_t i = 0; i < timingFonts_.size(); ++i) {
             const auto& options = fontOptions[i];
             timingFonts_[i].family = readInteger(options.familyKey, 0, 0, static_cast<int>(fontFamilies.size()) - 1);
             timingFonts_[i].size = readInteger(options.sizeKey, options.initial, options.minimum, options.maximum);
         }
+        for (std::size_t i = 0; i < tireFontSizes_.size(); ++i) {
+            const auto& option = tireFontOptions[i];
+            tireFontSizes_[i] = readInteger(option.key, option.initial, option.minimum, option.maximum);
+        }
         const int previousLead = readInteger("yellowLead", defaultShiftTolerance, 0, maxShiftOffset);
         shiftTolerance_ = readInteger("shiftToleranceRpm", previousLead, 0, maxShiftOffset);
         revLimiterWarning_ = readInteger("revLimiterWarningRpm", defaultRevLimiterWarning, 0, maxShiftOffset);
+        revLimiterFlash_ = readInteger("revLimiterFlashRpm", defaultRevLimiterFlash, 0, maxShiftOffset);
         motecBackgroundOpacity_ = readInteger("motecBackgroundOpacity", 0, 0, 100);
         pedalSeconds_ = readInteger("pedalSeconds", defaultPedalSeconds, minPedalSeconds, maxPedalSeconds);
+        radarTone_ = readInteger("radarTone", 0, 0, static_cast<int>(radarSounds::names.size()) - 1);
+        radarMinDb_ = readInteger("radarMinDb", defaultRadarMinDb, radarQuietestDb, radarLoudestDb);
+        radarMaxDb_ = readInteger("radarMaxDb", defaultRadarMaxDb, radarQuietestDb, radarLoudestDb);
+        if (radarMinDb_ > radarMaxDb_) std::swap(radarMinDb_, radarMaxDb_);
+        radarPreviewUntil_ = 0;
+        deltaSwitchKey_ = readInteger("deltaSwitchKey", 0, 0, 255);
+        if (!supportedDeltaKey(deltaSwitchKey_)) deltaSwitchKey_ = 0;
+        deltaSwitchDown_ = deltaSwitchKey_ && keyDown(deltaSwitchKey_);
+        deltaWheelButton_.reset();
+        const auto deviceId = layout.text("deltaWheelId");
+        const int wheelButton = readInteger("deltaWheelButton", -1, 0, 127);
+        if (deviceId && wheelButton >= 0 && validWheelId(*deviceId)) {
+            const auto deviceName = layout.text("deltaWheelName");
+            deltaWheelButton_ = WheelButton{*deviceId, deviceName ? *deviceName : L"", static_cast<unsigned>(wheelButton)};
+            deltaSwitchKey_ = 0;
+            deltaSwitchDown_ = false;
+        }
+        for (std::size_t side = 0; side < relativeLimits_.size(); ++side) {
+            relativeLimits_[side] = readInteger(relativeLimitKeys[side], defaultRelativeRows, 0, maxRelativeRows);
+        }
         for (auto& widget : widgets_) {
-            const std::regex field(std::string("\"") + widget.name +
-                R"("\s*:\s*\[\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\])");
-            std::smatch match;
-            if (!std::regex_search(content, match, field)) continue;
-            try {
-                const auto x = std::stoi(match[1]);
-                const auto y = std::stoi(match[2]);
-                const auto scale = std::stod(match[3]);
-                const auto verticalScale = match[4].matched ? std::stod(match[4]) : scale;
-                if (scale >= 0.65 && scale <= 2.5 && verticalScale >= 0.65 && verticalScale <= 2.5) {
-                    widget.x = x;
-                    widget.y = y;
-                    widget.scale = scale;
-                    widget.verticalScale = verticalScale;
-                }
-            } catch (const std::exception&) {
-                // Keep defaults when a saved entry cannot be read.
+            if (widget.kind == Kind::PedalInputs) {
+                sizePedalInputs(widget);
+                setDefaultPosition(widget);
             }
+            if (widget.kind == Kind::Tires) widget.width = tireWidgetWidth();
+            const auto values = layout.position(widget.name);
+            if (!validPlacement(values)) continue;
+            widget.x = static_cast<int>((*values)[0]);
+            widget.y = static_cast<int>((*values)[1]);
+            widget.scale = (*values)[2];
+            widget.verticalScale = values->back();
         }
     }
 
-    bool saveLayout() const {
-        if (layout_.empty()) return false;
-        std::error_code error;
-        std::filesystem::create_directories(layout_.parent_path(), error);
-        auto temp = layout_;
-        temp.replace_extension(L".cpp.tmp");
-        std::ofstream file(temp);
+    std::string serializeLayout(std::wstring_view name) const {
+        std::ostringstream file;
         file.imbue(std::locale::classic());
         file << "{\n";
+        if (const auto encoded = profileFile::quoteName(name)) file << "  \"profileName\": " << *encoded << ",\n";
         for (std::size_t i = 0; i < widgets_.size(); ++i) {
             const auto& widget = widgets_[i];
             file << "  \"" << widget.name << "\": [" << widget.x << ", " << widget.y
@@ -584,6 +887,9 @@ class Hud {
         for (std::size_t i = 0; i < tireColors_.size(); ++i) {
             file << "  \"" << tireColorNames[i] << "\": " << tireColors_[i] << ",\n";
         }
+        for (std::size_t i = 0; i < tireFontSizes_.size(); ++i) {
+            file << "  \"" << tireFontOptions[i].key << "\": " << tireFontSizes_[i] << ",\n";
+        }
         for (std::size_t i = 0; i < timingFonts_.size(); ++i) {
             file << "  \"" << fontOptions[i].familyKey << "\": " << timingFonts_[i].family << ",\n"
                  << "  \"" << fontOptions[i].sizeKey << "\": " << timingFonts_[i].size << ",\n";
@@ -591,14 +897,102 @@ class Hud {
         for (std::size_t i = 0; i < pedalColors_.size(); ++i) {
             file << "  \"" << pedalColorNames[i] << "\": " << pedalColors_[i] << ",\n";
         }
+        for (std::size_t i = 0; i < pedalInputColors_.size(); ++i) {
+            file << "  \"" << pedalInputColorNames[i] << "\": " << pedalInputColors_[i] << ",\n";
+        }
+        if (deltaWheelButton_) {
+            if (const auto id = profileFile::quoteName(deltaWheelButton_->deviceId)) {
+                file << "  \"deltaWheelId\": " << *id << ",\n"
+                     << "  \"deltaWheelButton\": " << deltaWheelButton_->index << ",\n";
+                if (const auto deviceName = profileFile::quoteName(deltaWheelButton_->deviceName)) {
+                    file << "  \"deltaWheelName\": " << *deviceName << ",\n";
+                }
+            }
+        }
         file << "  \"pedalSeconds\": " << pedalSeconds_ << ",\n"
+             << "  \"radarTone\": " << radarTone_ << ",\n"
+             << "  \"radarMinDb\": " << radarMinDb_ << ",\n"
+             << "  \"radarMaxDb\": " << radarMaxDb_ << ",\n"
+             << "  \"deltaSwitchKey\": " << deltaSwitchKey_ << ",\n"
+             << "  \"" << relativeLimitKeys[0] << "\": " << relativeLimits_[0] << ",\n"
+             << "  \"" << relativeLimitKeys[1] << "\": " << relativeLimits_[1] << ",\n"
              << "  \"shiftToleranceRpm\": " << shiftTolerance_ << ",\n"
              << "  \"revLimiterWarningRpm\": " << revLimiterWarning_ << ",\n"
+             << "  \"revLimiterFlashRpm\": " << revLimiterFlash_ << ",\n"
              << "  \"motecBackgroundOpacity\": " << motecBackgroundOpacity_ << ",\n"
              << "  \"motecBackgroundColor\": " << motecBackgroundColor_[0] << "\n";
         file << "}\n";
-        file.close();
-        return file && MoveFileExW(temp.c_str(), layout_.c_str(), MOVEFILE_REPLACE_EXISTING);
+        return file.str();
+    }
+
+    bool saveLayout() const {
+        if (activeProfile_ == 0) return true;
+        if (profileDirectory_.empty()) return false;
+        std::error_code error;
+        std::filesystem::create_directories(profileDirectory_, error);
+        return writeProfileFile(profilePath(activeProfile_), serializeLayout(profileName(activeProfile_)), true);
+    }
+
+    std::optional<std::string> namedProfileContent(int id, std::wstring_view name) const {
+        if (id == activeProfile_) return serializeLayout(name);
+        const auto layout = profileFile::read(profilePath(id));
+        return layout ? profileFile::withName(*layout, name) : std::nullopt;
+    }
+
+    bool renameProfile(int id, const std::wstring& name) {
+        if (!profileFile::quoteName(name)) return false;
+        const auto content = namedProfileContent(id, name);
+        if (!content || !writeProfileFile(profilePath(id), *content, true)) return false;
+        profileNames_[id] = name;
+        return true;
+    }
+
+    bool exportProfile(int id, const std::filesystem::path& destination) const {
+        if (_wcsicmp(destination.extension().c_str(), L".json") != 0) return false;
+        std::error_code error;
+        if (std::filesystem::equivalent(destination.parent_path(), profileDirectory_, error)) {
+            const auto filename = destination.filename();
+            for (int profile = 1; profile <= profileLimit; ++profile) {
+                if (_wcsicmp(filename.c_str(), profilePath(profile).filename().c_str()) == 0) return false;
+            }
+        }
+        const auto content = namedProfileContent(id, profileName(id));
+        return content && writeProfileFile(destination, *content, true);
+    }
+
+    const wchar_t* importProfile(int id, const std::filesystem::path& source) {
+        const auto layout = profileFile::read(source);
+        if (!layout || !std::any_of(widgets_.begin(), widgets_.end(), [&](const Widget& widget) {
+                return validPlacement(layout->position(widget.name));
+            })) return L"Ce fichier ne contient pas de profil Taaque HUD valide.";
+        auto name = layout->name.value_or(profileDialogs::trimName(source.stem().wstring()));
+        if (!profileFile::quoteName(name)) name = defaultProfileName(id);
+        const auto content = profileFile::withName(*layout, name);
+        const auto target = profilePath(id);
+        std::error_code error;
+        std::filesystem::create_directories(profileDirectory_, error);
+        if (!content || error || !writeProfileFile(target, *content, false)) {
+            return L"Impossible d’importer le profil.";
+        }
+        if (!selectProfile(id, false)) {
+            DeleteFileW(target.c_str());
+            return L"Impossible d’activer le profil importé.";
+        }
+        return nullptr;
+    }
+
+    void sizePedalInputs(Widget& widget) const {
+        const bool vertical = displayOptions_[PedalInputsVertical];
+        widget.width = vertical ? verticalPedalWidth : pedalInputsWidth;
+        widget.height = vertical ? verticalPedalHeight : pedalInputsHeight;
+    }
+
+    int tireColumnWidth() const {
+        return tireBaseColumnWidth + 4 * std::max(0, tireFontSizes_[TireTemperatureFont] - tireFontOptions[TireTemperatureFont].initial);
+    }
+
+    int tireWidgetWidth() const {
+        return tiresBaseWidth + 6 * (tireColumnWidth() - tireBaseColumnWidth);
     }
 
     static void setDefaultPosition(Widget& widget) {
@@ -606,10 +1000,20 @@ class Hud {
         const int centered = (GetSystemMetrics(SM_CXSCREEN) - widget.width) / 2;
         switch (widget.kind) {
         case Kind::Best: widget.x = 40; widget.y = 65; break;
+        case Kind::LastLap: widget.x = 40; widget.y = 168; break;
+        case Kind::Relative: widget.x = 40; widget.y = 250; break;
+        case Kind::Damage:
+            widget.x = std::max(40, GetSystemMetrics(SM_CXSCREEN) - raceInfoWidth - widget.width - 36);
+            widget.y = 30;
+            break;
         case Kind::Delta: widget.x = centered; widget.y = screenHeight * 2 / 5; break;
         case Kind::Motec: widget.x = centered; widget.y = screenHeight * 7 / 10; break;
         case Kind::Tires: widget.x = 40; widget.y = screenHeight * 3 / 4; break;
         case Kind::PedalGraph: widget.x = centered; widget.y = std::max(0, screenHeight * 7 / 10 - widget.height - 12); break;
+        case Kind::PedalInputs:
+            widget.x = std::max(0, GetSystemMetrics(SM_CXSCREEN) / 2 - pedalGraphWidth / 2 - 12 - widget.width);
+            widget.y = std::max(0, screenHeight * 7 / 10 - pedalGraphHeight - 12 + (pedalGraphHeight - widget.height) / 2);
+            break;
         case Kind::Fuel:
             widget.x = std::max(0, GetSystemMetrics(SM_CXSCREEN) - widget.width - 24);
             widget.y = std::max(0, screenHeight - widget.height - 40);
@@ -638,9 +1042,12 @@ class Hud {
         switch (widget.kind) {
         case Kind::Delta:
             for (const auto option : deltaOptions) displayOptions_[option] = defaultDisplayOptions[option];
+            deltaSwitchKey_ = 0;
+            deltaWheelButton_.reset();
+            capturingDeltaKey_ = deltaSwitchDown_ = compareLastLap_ = false;
             deltaColors_ = defaultColors;
             for (std::size_t i = 0; i < timingFonts_.size(); ++i) timingFonts_[i] = {0, fontOptions[i].initial};
-            widget.height = deltaLayout(cards_).height;
+            widget.height = currentDeltaLayout().height;
             break;
         case Kind::Motec:
             motecColors_ = defaultMotecColors;
@@ -648,16 +1055,31 @@ class Hud {
             motecBackgroundOpacity_ = 0;
             shiftTolerance_ = defaultShiftTolerance;
             revLimiterWarning_ = defaultRevLimiterWarning;
+            revLimiterFlash_ = defaultRevLimiterFlash;
             break;
         case Kind::Tires:
             tireColors_ = defaultTireColors;
+            for (std::size_t i = 0; i < tireFontSizes_.size(); ++i) tireFontSizes_[i] = tireFontOptions[i].initial;
+            widget.width = tireWidgetWidth();
             break;
         case Kind::PedalGraph:
             pedalColors_ = defaultPedalColors;
             pedalSeconds_ = defaultPedalSeconds;
             break;
+        case Kind::PedalInputs:
+            displayOptions_[PedalInputsVertical] = defaultDisplayOptions[PedalInputsVertical];
+            pedalInputColors_ = defaultPedalInputColors;
+            sizePedalInputs(widget);
+            break;
         case Kind::Radar:
             for (const auto option : radarOptions) displayOptions_[option] = defaultDisplayOptions[option];
+            radarTone_ = 0;
+            radarMinDb_ = defaultRadarMinDb;
+            radarMaxDb_ = defaultRadarMaxDb;
+            radarPreviewUntil_ = 0;
+            break;
+        case Kind::Relative:
+            relativeLimits_.fill(defaultRelativeRows);
             break;
         default:
             break;
@@ -693,6 +1115,7 @@ class Hud {
     }
 
     int editorDimensionAt(POINT screenPoint) const {
+        if (profilePageOpen_) return -1;
         ScreenToClient(editor_.window, &screenPoint);
         const double x = screenPoint.x / editor_.scale;
         const double y = screenPoint.y / editor_.scale;
@@ -701,9 +1124,11 @@ class Hud {
     }
 
     HWND wheelTarget(POINT point) const {
-        if (!edit_ || !visible_) return nullptr;
         const auto window = WindowFromPoint(point);
-        if (window == editor_.window) return editorDimensionAt(point) >= 0 ? window : nullptr;
+        if (window && window == editor_.window && (desktopEditor_ || (edit_ && visible_))) {
+            return editorDimensionAt(point) >= 0 ? window : nullptr;
+        }
+        if (!edit_ || !visible_ || desktopEditor_) return nullptr;
         for (const auto& widget : widgets_) {
             if (widget.window == window && !widget.dragging) return window;
         }
@@ -740,8 +1165,10 @@ class Hud {
             auto& widget = widgets_[editedWidget_];
             resize(editorDimensionAt(point) == 0 ? widget.scale : widget.verticalScale);
             place(widget);
-            SetWindowPos(editor_.window, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (!desktopEditor_) {
+                SetWindowPos(editor_.window, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             refreshEditor();
         } else {
             resize(target.scale);
@@ -763,25 +1190,44 @@ class Hud {
 
     Frame preview() {
         const double elapsed = (GetTickCount64() - started_) / 1000.0;
+        constexpr double demoLapSeconds = 18.0;
         Frame result{};
-        result.lap = static_cast<int>(elapsed / 12);
+        result.lap = 1 + static_cast<int>(elapsed / demoLapSeconds);
         result.pitStops = result.lap / 4;
         result.valid = true;
         const float scenario = static_cast<float>(std::fmod(elapsed, 12.0));
-        result.raceInfo = {scenario >= 4.f, scenario >= 8.f, 135, 200, 60.f};
+        const auto sectorTimes = [](int lap) {
+            return std::array{30.871f, 25.918f, 34.563f + (lap % 2) * 0.2f};
+        };
+        const auto times = sectorTimes(result.lap);
+        const auto progress = static_cast<float>(std::fmod(elapsed, demoLapSeconds) / demoLapSeconds);
+        result.currentLap = std::max(0.001f, progress * (times[0] + times[1] + times[2]));
+        result.trackSector = 1;
+        if (*result.currentLap >= times[0]) {
+            result.current[0] = times[0];
+            result.trackSector = 2;
+        }
+        if (*result.currentLap >= times[0] + times[1]) {
+            result.current[1] = times[1];
+            result.trackSector = 3;
+        }
+        const int tractionLevel = 2 + (static_cast<int>(elapsed / 8.0) % 3);
+        result.raceInfo = {scenario >= 4.f, scenario >= 8.f, 135, 200, 40.f + 10.f * tractionLevel};
         result.startLights = scenario < 5.f ? 1 + static_cast<int>(scenario) : (scenario < 7.f ? 6 : -1);
-        result.radar.cars[0] = {3.4f, 18.f - scenario * 4.f};
-        result.radar.cars[1] = {-5.f, -19.f + scenario};
+        result.radar.cars[0] = {3.4f, 42.f - scenario * 7.f};
+        result.radar.cars[1] = {-8.f, -42.f + scenario * 7.f};
         result.radar.count = 2;
-        result.vehicle = {2, 1, 3, 1, 58.5f, 93.f, BoostState::Ready, BoostState::Idle};
+        const int headlights = scenario < 2.f ? 0 : (scenario < 8.f ? headlightsOn : headlightsStrobing);
+        result.vehicle = {2, 1, tractionLevel, headlights, 58.5f, 93.f, BoostState::Ready, BoostState::Idle};
         result.best = 92.614f;
         result.personalBest = 93.214f;
         result.delta = static_cast<float>(std::sin(elapsed * 0.9) * 1.65);
         result.reference = {31.210f, 26.225f, 34.503f};
         result.records = {30.620f, 26.018f, 34.390f};
-        const Splits times{30.871f, 25.918f, 34.563f};
-        if (result.lap) result.previous = times;
-        result.previousLap = 93.214f;
+        const auto previous = sectorTimes(result.lap - 1);
+        result.previous = {previous[0], previous[1], previous[2]};
+        result.previousLap = previous[0] + previous[1] + previous[2];
+        result.lastLapValid = true;
         result.maxEngineRpm = 9200.f;
         result.speedKmh = 84.f + static_cast<float>(std::fmod(elapsed * 12, 160.0));
         result.shiftRpm = 8300.f;
@@ -791,10 +1237,11 @@ class Hud {
         const float phase = static_cast<float>(std::fmod(elapsed, 4.0));
         result.pedals = {std::clamp((phase - 1.3f) * 0.7f, 0.f, 1.f),
                          std::clamp(0.8f - std::abs(phase - 0.65f), 0.f, 1.f),
-                         phase > 2.4f && phase < 2.85f, phase > 0.45f && phase < 0.8f};
-        result.fuel = {{std::max(0.f, 18.4f - static_cast<float>(elapsed / 12) * 2.8f), 2.8f},
-                       {std::max(0.f, 61.f - static_cast<float>(elapsed / 12) * 9.f), 9.f},
-                       static_cast<float>(std::fmod(elapsed, 12.0) / 12.0), {}, 12, 1, true, true};
+                         phase > 2.4f && phase < 2.85f, phase > 0.45f && phase < 0.8f,
+                         std::clamp(1.f - std::abs(phase - 1.2f) * 3.f, 0.f, 1.f)};
+        const auto demoLaps = static_cast<float>(elapsed / demoLapSeconds);
+        result.fuel = {{std::max(0.f, 18.4f - demoLaps * 2.8f), 2.8f},
+                       {std::max(0.f, 61.f - demoLaps * 9.f), 9.f}, progress, {}, 12, 1, true};
         result.tires = sampleTires;
         const float heat = static_cast<float>(std::sin(elapsed * 0.7)) * 2.3f;
         for (auto& tire : result.tires) {
@@ -803,23 +1250,25 @@ class Hud {
             *tire.dust *= 1.f - static_cast<float>(std::fmod(elapsed, 10.0) / 10.0);
             *tire.brakeTemp += heat * 28.f;
         }
-        if (std::fmod(elapsed, 12.0) >= 4) result.current[0] = times[0];
-        if (std::fmod(elapsed, 12.0) >= 8) result.current[1] = times[1];
         status_ = L"Mode démonstration";
         return result;
     }
 
-    static bool isRaceRoomProcess(DWORD pid) {
+    static std::wstring processName(DWORD pid) {
         const auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!process) return false;
+        if (!process) return {};
         wchar_t path[1024]{};
         DWORD length = static_cast<DWORD>(std::size(path));
         const bool gotPath = QueryFullProcessImageNameW(process, 0, path, &length) != FALSE;
         CloseHandle(process);
-        if (!gotPath) return false;
+        if (!gotPath) return {};
         const auto separator = wcsrchr(path, L'\\');
-        const auto name = separator ? separator + 1 : path;
-        return _wcsicmp(name, L"RRRE64.exe") == 0 || _wcsicmp(name, L"RRRE.exe") == 0;
+        return separator ? separator + 1 : path;
+    }
+
+    static bool isRaceRoomProcess(DWORD pid) {
+        const auto name = processName(pid);
+        return _wcsicmp(name.c_str(), L"RRRE64.exe") == 0 || _wcsicmp(name.c_str(), L"RRRE.exe") == 0;
     }
 
     static bool displayedBounds(HWND window, RECT& bounds) {
@@ -833,25 +1282,38 @@ class Hud {
         return !IsRectEmpty(&bounds) && MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL);
     }
 
-    static bool desktopIsActive() {
-        const auto foreground = GetForegroundWindow();
-        if (!foreground || foreground == GetDesktopWindow() || foreground == GetShellWindow()) return true;
-        const auto root = GetAncestor(foreground, GA_ROOT);
-        wchar_t className[64]{};
-        GetClassNameW(root ? root : foreground, className, static_cast<int>(std::size(className)));
-        return wcscmp(className, L"Progman") == 0 || wcscmp(className, L"WorkerW") == 0 ||
-               wcscmp(className, L"Shell_TrayWnd") == 0 || wcscmp(className, L"Shell_SecondaryTrayWnd") == 0;
+    static bool coversGame(HWND window, const RECT& bounds, const RECT& overlap) {
+        const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        if (style & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)) return false;
+        if ((style & WS_EX_NOACTIVATE) && !(style & WS_EX_APPWINDOW)) return false;
+        if (style & WS_EX_LAYERED) {
+            BYTE alpha{};
+            DWORD flags{};
+            const bool uniformOpacity = GetLayeredWindowAttributes(window, nullptr, &alpha, &flags) != FALSE;
+            if (uniformOpacity && (flags & LWA_ALPHA) && alpha == 0) return false;
+            // A per-pixel overlay without an application frame or title can have a full-screen rectangle.
+            if (!uniformOpacity && !(style & WS_EX_APPWINDOW) && GetForegroundWindow() != window &&
+                (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) != WS_CAPTION && !GetWindowTextLengthW(window)) {
+                return false;
+            }
+        }
+
+        const auto dpi = GetDpiForWindow(window);
+        const int margin = MulDiv(8, dpi ? static_cast<int>(dpi) : 96, 96);
+        const auto width = overlap.right - overlap.left, height = overlap.bottom - overlap.top;
+        // Ignore a window's thin fringe extending onto a neighbouring screen.
+        return !(width <= margin && width < bounds.right - bounds.left) &&
+               !(height <= margin && height < bounds.bottom - bounds.top);
     }
 
-    bool raceRoomInFront() {
-        if (desktopIsActive()) return false;
+    RaceExposure raceRoomExposure() {
         RECT raceBounds{};
         DWORD pid = 0;
         if (!raceWindow_ || !GetWindowThreadProcessId(raceWindow_, &pid) || pid != racePid_ ||
             !displayedBounds(raceWindow_, raceBounds)) {
             raceWindow_ = nullptr;
             const auto now = GetTickCount64();
-            if (now < nextRaceWindowSearch_) return false;
+            if (now < nextRaceWindowSearch_) return RaceExposure::WindowUnavailable;
             nextRaceWindowSearch_ = now + 300;
             struct Candidate { HWND window = nullptr; DWORD pid = 0; LONGLONG area = 0; } best;
             EnumWindows([](HWND window, LPARAM data) -> BOOL {
@@ -868,57 +1330,57 @@ class Hud {
             }, reinterpret_cast<LPARAM>(&best));
             raceWindow_ = best.window;
             racePid_ = best.pid;
-            if (!raceWindow_ || !displayedBounds(raceWindow_, raceBounds)) return false;
+            if (!raceWindow_ || !displayedBounds(raceWindow_, raceBounds)) return RaceExposure::WindowUnavailable;
+        }
+
+        RECT client{};
+        POINT origin{};
+        if (GetClientRect(raceWindow_, &client) && ClientToScreen(raceWindow_, &origin)) {
+            OffsetRect(&client, origin.x, origin.y);
+            if (!IntersectRect(&raceBounds, &raceBounds, &client) ||
+                !MonitorFromRect(&raceBounds, MONITOR_DEFAULTTONULL)) return RaceExposure::WindowUnavailable;
         }
 
         const DWORD hudPid = GetCurrentProcessId();
+        const HWND shell = GetShellWindow();
         HWND window = GetWindow(raceWindow_, GW_HWNDPREV);
         for (int visited = 0; window && visited < 4096; ++visited, window = GetWindow(window, GW_HWNDPREV)) {
             DWORD owner = 0;
             GetWindowThreadProcessId(window, &owner);
-            if (!owner || owner == hudPid || owner == racePid_ || window == GetShellWindow()) continue;
-            const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-            // Floating utility and overlay windows don't cover the game as an application does.
-            if (style & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)) continue;
+            if (!owner || owner == racePid_ || (owner == hudPid && !(desktopEditor_ && window == editor_.window))) continue;
             RECT bounds{}, intersection{};
             if (!displayedBounds(window, bounds) || !IntersectRect(&intersection, &raceBounds, &bounds) ||
                 !MonitorFromRect(&intersection, MONITOR_DEFAULTTONULL)) continue;
             wchar_t className[64]{};
             GetClassNameW(window, className, static_cast<int>(std::size(className)));
-            if (wcscmp(className, L"Shell_TrayWnd") == 0 || wcscmp(className, L"Shell_SecondaryTrayWnd") == 0 ||
-                wcscmp(className, L"WorkerW") == 0) continue;
-            return false;
+            if (wcscmp(className, L"Shell_TrayWnd") == 0 || wcscmp(className, L"Shell_SecondaryTrayWnd") == 0) continue;
+            // Show Desktop raises the shell's desktop surface above windows it cannot minimize.
+            if (window == shell || wcscmp(className, L"Progman") == 0) return RaceExposure::Desktop;
+            if (wcscmp(className, L"WorkerW") == 0) {
+                const auto icons = FindWindowExW(window, nullptr, L"SHELLDLL_DefView", nullptr);
+                if (icons && IsWindowVisible(icons)) return RaceExposure::Desktop;
+                continue;
+            }
+            if (coversGame(window, bounds, intersection)) {
+                coveringWindow_ = window;
+                coveringSize_ = {intersection.right - intersection.left, intersection.bottom - intersection.top};
+                return RaceExposure::Covered;
+            }
         }
-        return !window;
-    }
-
-    void updateStint(const Frame& frame) {
-        if (frame.lap < 0) return;
-        if (stintSession_ != frame.session || observedLap_ > frame.lap) {
-            stintSession_ = frame.session;
-            stintStart_ = frame.pitStops == 0 ? 0 : frame.lap;
-            observedPitStops_ = frame.pitStops;
-            pitServiceSeen_ = false;
-        }
-        if (frame.pitState == 3 || (observedPitStops_ >= 0 && frame.pitStops > observedPitStops_)) {
-            pitServiceSeen_ = true;
-        }
-        if (pitServiceSeen_ && frame.inPitLane != 1 && frame.pitState != 3) {
-            stintStart_ = frame.lap;
-            pitServiceSeen_ = false;
-        }
-        observedLap_ = frame.lap;
-        if (frame.pitStops >= 0) observedPitStops_ = frame.pitStops;
+        return window ? RaceExposure::WindowUnavailable : RaceExposure::Uncovered;
     }
 
     static bool radarClose(const RadarCar& car) {
         return std::abs(car.lateral) <= 4.5f && std::abs(car.ahead) <= 9.f;
     }
 
-    bool radarInRange(const RadarCar& car) const {
-        if (displayOptions_[RadarRound]) return std::hypot(car.lateral, car.ahead) <= 30.f;
-        return std::abs(car.lateral) <= 12.f && std::abs(car.ahead) <= 30.f;
+    float radarRangeFraction(const RadarCar& car) const {
+        if (!std::isfinite(car.lateral) || !std::isfinite(car.ahead)) return std::numeric_limits<float>::infinity();
+        if (displayOptions_[RadarRound]) return std::hypot(car.lateral, car.ahead) / 30.f;
+        return std::max(std::abs(car.lateral) / 12.f, std::abs(car.ahead) / 30.f);
     }
+
+    bool radarInRange(const RadarCar& car) const { return radarRangeFraction(car) <= 1.f; }
 
     int displayedStartLights() const {
         if (!frame_) return -1;
@@ -937,7 +1399,7 @@ class Hud {
             if (shiftContext_) resetShiftAdvice();
             return;
         }
-        const auto context = std::make_pair(frame.session, frame.modelId);
+        const auto context = std::make_tuple(frame.session, frame.modelId, frame.vehicle.engineMap);
         if (shiftContext_ != context || frame.simulationTicks < lastShiftTick_) {
             resetShiftAdvice();
             shiftContext_ = context;
@@ -949,11 +1411,11 @@ class Hud {
                 lastShiftGear_ = gear;
                 gearSinceTick_ = frame.simulationTicks;
             }
+            const auto& pedals = frame.pedals;
+            const float throttle = pedals.throttle.value_or(0.f);
             const float left = std::abs(frame.rearWheelAngularSpeed[0]);
             const float right = std::abs(frame.rearWheelAngularSpeed[1]);
             const float mean = (left + right) * 0.5f;
-            const auto& pedals = frame.pedals;
-            const float throttle = pedals.throttle.value_or(0.f);
             if (gear > 0 && lastShiftTick_ - gearSinceTick_ >= 60 && frame.engineRpm &&
                 throttle >= 0.98f && pedals.brake.value_or(1.f) <= 0.025f &&
                 frame.clutch >= 0.f && frame.clutch < 0.025f && !pedals.tractionActive &&
@@ -970,46 +1432,194 @@ class Hud {
         }
     }
 
+    RelativeDisplay relativePreview() const {
+        RelativeDisplay display;
+        const auto player = sampleRelative.begin() + maxRelativeRows;
+        display.rows.assign(player - relativeLimits_[0], player + 1 + relativeLimits_[1]);
+        return display;
+    }
+
+    void updateDeltaShortcut() {
+        const bool modifiers = keyDown(VK_CONTROL) || keyDown(VK_SHIFT) || keyDown(VK_MENU) ||
+                               keyDown(VK_LWIN) || keyDown(VK_RWIN);
+        const std::vector<WheelButton>* wheelPresses = nullptr;
+        if (capturingDeltaKey_ || deltaWheelButton_) wheelPresses = &wheelButtons_.poll(widgets_.front().window);
+        else wheelButtons_.close();
+        if (capturingDeltaKey_) {
+            const bool canCapture = desktopEditor_ ? GetForegroundWindow() == editor_.window : visible_ && edit_;
+            if (!canCapture || !customizeOpen_ || profilePageOpen_ || editedWidget_ != 1 || keyDown(VK_ESCAPE)) {
+                capturingDeltaKey_ = false;
+                if (customizeOpen_) refreshEditor();
+            } else {
+                const auto button = std::find_if(wheelPresses->begin(), wheelPresses->end(),
+                    [](const WheelButton& value) { return value.rising; });
+                if (button != wheelPresses->end()) {
+                    deltaWheelButton_ = *button;
+                    deltaSwitchKey_ = 0;
+                    deltaSwitchDown_ = capturingDeltaKey_ = false;
+                    saveLayout();
+                    refreshEditor();
+                    return;
+                }
+                for (int key = 0; key < static_cast<int>(deltaCaptureKeys_.size()); ++key) {
+                    if (!supportedDeltaKey(key)) continue;
+                    const bool pressed = keyDown(key);
+                    const bool wasDown = std::exchange(deltaCaptureKeys_[key], pressed);
+                    if (pressed && !wasDown && !modifiers) {
+                        deltaSwitchKey_ = key;
+                        deltaWheelButton_.reset();
+                        deltaSwitchDown_ = true;
+                        capturingDeltaKey_ = false;
+                        saveLayout();
+                        refreshEditor();
+                        break;
+                    }
+                }
+                return;
+            }
+        }
+        const bool pressed = deltaSwitchKey_ && keyDown(deltaSwitchKey_);
+        const bool wasDown = std::exchange(deltaSwitchDown_, pressed);
+        const bool keyboardEdge = pressed && !wasDown && !modifiers;
+        const bool wheelEdge = deltaWheelButton_ && wheelPresses && std::any_of(wheelPresses->begin(), wheelPresses->end(),
+            [this](const WheelButton& button) {
+                return button.rising && button.index == deltaWheelButton_->index &&
+                       _wcsicmp(button.deviceId.c_str(), deltaWheelButton_->deviceId.c_str()) == 0;
+            });
+        if ((keyboardEdge || wheelEdge) && visible_ && (standaloneDemo_ || GetForegroundWindow() == raceWindow_)) {
+            compareLastLap_ = !compareLastLap_;
+            showNotice(compareLastLap_ ? (lastLapComparison_.lapTime ? L"Delta · Dernier tour valide"
+                : L"Delta · En attente d’un dernier tour valide enregistré") : L"Delta · Meilleur tour personnel");
+            if (customizeOpen_) refreshEditor();
+        }
+    }
+
+    std::optional<float> radarSoundLevel(ULONGLONG now) const {
+        const bool canPreview = desktopEditor_ ? GetForegroundWindow() == editor_.window : visible_;
+        if (canPreview && customizeOpen_ && !profilePageOpen_ && editedWidget_ == 7 && now < radarPreviewUntil_) {
+            return static_cast<float>(radarMaxDb_);
+        }
+        if (!visible_ || !frame_) return {};
+        if ((!demo_ && !displayOptions_[ShowRadar]) || !displayOptions_[RadarSound]) return {};
+        const auto& radar = frame_->radar;
+        float nearest = std::numeric_limits<float>::infinity();
+        for (std::size_t i = 0; i < radar.count; ++i) {
+            nearest = std::min(nearest, radarRangeFraction(radar.cars[i]));
+        }
+        if (nearest > 1.f) return {};
+        return radarMaxDb_ + nearest * (radarMinDb_ - radarMaxDb_);
+    }
+
+    void updateRadarSound(ULONGLONG now) {
+        if (const auto level = radarSoundLevel(now)) radarLoop_.update(radarTone_, *level);
+        else radarLoop_.stop();
+    }
+
+    void updateHeadlightFlash(ULONGLONG now) {
+        const int lights = frame_ ? frame_->vehicle.headlights : -1;
+        if (lights == headlightsStrobing) {
+            if (!headlightFlashStarted_) headlightFlashStarted_ = now;
+        } else if (headlightFlashStarted_ && (lights < 0 || now - *headlightFlashStarted_ >= 2 * headlightFlashHalfPeriod)) {
+            headlightFlashStarted_.reset();
+        }
+    }
+
+    bool headlightsLit(ULONGLONG now) const {
+        if (headlightFlashStarted_) return ((now - *headlightFlashStarted_) / headlightFlashHalfPeriod) % 2 == 0;
+        return frame_ && frame_->vehicle.headlights == headlightsOn;
+    }
+
     void tick() {
-        frame_ = demo_ ? std::optional<Frame>(preview()) : source_.read(status_);
+        const auto now = GetTickCount64();
+        auto& displayTiming = demo_ ? demoTiming_ : timing_;
+        auto& lapCounters = demo_ ? demoLapCounters_ : lapCounters_;
+        bool timingReset = false;
+        frame_ = standaloneDemo_ ? std::optional<Frame>(preview()) : source_.read(status_, timingReset);
+        if (timingReset && !sourceTimingReset_) {
+            timing_.reset();
+            lastLapTracker_.reset();
+            if (!demo_) {
+                cards_ = {};
+                tractionNotice_ = {};
+            }
+            lapCounters_.enteredGarage();
+        }
+        sourceTimingReset_ = timingReset;
+        if (demo_ && !standaloneDemo_ && frame_) {
+            timing_.update(*frame_, displayOptions_[KeepInvalidDelta], now);
+            const bool restarted = restartsStint(timing_.takeResetReason());
+            if (restarted) lastLapTracker_.reset();
+            lastLapTracker_.update(*frame_, displayOptions_[KeepInvalidDelta], now, timing_.sectorClock());
+            lapCounters_.update(*frame_, now, restarted);
+            frame_ = preview();
+        }
+        const auto rawDelta = frame_ ? frame_->delta : Seconds{};
+        sessionPersonalBest_ = frame_ ? frame_->personalBest : Seconds{};
         const bool onTrack = frame_.has_value();
         if (onTrack && !demo_) updateShiftAdvice(*frame_);
         else if (shiftContext_) resetShiftAdvice();
+        if (onTrack) cards_ = displayTiming.update(*frame_, displayOptions_[KeepInvalidDelta], now);
+        const auto lapReset = displayTiming.takeResetReason();
+        updateHeadlightFlash(now);
         if (onTrack) {
-            frame_->delta = lapDelta_.update(*frame_, displayOptions_[KeepInvalidDelta]);
-            updateStint(*frame_);
+            if (demo_) {
+                const auto lap = frame_->previousLap;
+                lastLapComparison_ = {lap && frame_->currentLap && frame_->fuel.progress
+                    ? Seconds{*frame_->currentLap - *lap * *frame_->fuel.progress} : Seconds{}, lap};
+            } else {
+                if (restartsStint(lapReset)) lastLapTracker_.reset();
+                lastLapComparison_ = lastLapTracker_.update(*frame_, displayOptions_[KeepInvalidDelta], now, displayTiming.sectorClock());
+            }
+            tractionNotice_.update(*frame_, now);
+            lapCounters.update(*frame_, now, restartsStint(lapReset));
             fuelDisplay_ = fuelTracker_.update(*frame_);
-            const auto now = GetTickCount64();
+            relativeDisplay_ = demo_ ? relativePreview() : relativeTracker_.update(*frame_, relativeLimits_[0], relativeLimits_[1]);
+            auto& relative = widgets_[relativeWidgetIndex];
+            const int relativeHeight = relativeHeaderHeight + relativeRowHeight *
+                std::max(1, static_cast<int>(relativeDisplay_.rows.size()));
+            if (relative.height != relativeHeight) {
+                relative.height = relativeHeight;
+                place(relative, false);
+            }
             if (pedalSession_ != frame_->session || (!pedalHistory_.empty() &&
                 now - pedalHistory_.back().time > 250)) pedalHistory_.clear();
             pedalSession_ = frame_->session;
             pedalHistory_.push_back({now, frame_->pedals});
             while (now - pedalHistory_.front().time > maxPedalSeconds * 1000ULL) pedalHistory_.pop_front();
-            cards_ = sectors_.update(frame_);
-            auto& delta = widgets_[1];
-            const int height = deltaLayout(cards_).height;
-            if (delta.height != height) {
-                delta.height = height;
-                place(delta, false);
-            }
         } else {
-            lapDelta_ = {};
             pedalHistory_.clear();
             pedalSession_.reset();
+            relativeTracker_.reset();
+            relativeDisplay_ = {};
+            lastLapComparison_ = {};
         }
-        const auto now = GetTickCount64();
+        const bool flashOn = (now / motecFlashHalfPeriod) % 2 == 0;
+        if (flashOn != motecFlashOn_) {
+            motecFlashOn_ = flashOn;
+            if (customizeOpen_ && editedWidget_ == 2 && !editMotecColors_ && !editMotecBackground_) {
+                InvalidateRect(editor_.window, nullptr, FALSE);
+            }
+        }
         const int lights = onTrack ? frame_->startLights : -1;
         if (lights == 6 && previousStartLights_ >= 0 && previousStartLights_ < 6) greenUntil_ = now + 2000;
         if (!onTrack || (lights >= 1 && lights <= 5)) greenUntil_ = 0;
         previousStartLights_ = lights;
-        visible_ = onTrack && (demo_ || raceRoomInFront());
-        const bool radarAlert = visible_ && displayOptions_[ShowRadar] && displayOptions_[RadarSound] &&
-            std::any_of(frame_->radar.cars.begin(), frame_->radar.cars.begin() + frame_->radar.count, radarClose);
-        if (radarAlert && now >= nextRadarBeep_) {
-            MessageBeep(MB_OK);
-            nextRadarBeep_ = now + 750;
-        } else if (!radarAlert) {
-            nextRadarBeep_ = 0;
+        coveringWindow_ = nullptr;
+        const auto exposure = !onTrack ? RaceExposure::NotDriving : (standaloneDemo_ ? RaceExposure::Demo : raceRoomExposure());
+        visible_ = exposure == RaceExposure::Uncovered || exposure == RaceExposure::Demo;
+        updateDeltaShortcut();
+        if (onTrack) {
+            auto& delta = widgets_[1];
+            const int height = currentDeltaLayout().height;
+            if (delta.height != height) {
+                delta.height = height;
+                place(delta, false);
+            }
+        }
+        updateRadarSound(now);
+        if (radarSoundMenuOpen_ && keyDown(VK_ESCAPE)) {
+            radarSoundMenuOpen_ = false;
+            refreshEditor();
         }
         if (visible_) {
             for (auto& widget : widgets_) {
@@ -1025,8 +1635,7 @@ class Hud {
                 InvalidateRect(widget.window, nullptr, FALSE);
             }
         }
-        const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
-        const bool editChord = down(VK_CONTROL) && down(VK_SHIFT) && down(VK_MENU) && down('L');
+        const bool editChord = keyDown(VK_CONTROL) && keyDown(VK_SHIFT) && keyDown(VK_MENU) && keyDown('L');
         if (editChord && !editChordDown_) {
             edit_ = !edit_;
             for (auto& widget : widgets_) applyMode(widget);
@@ -1034,49 +1643,128 @@ class Hud {
         }
         editChordDown_ = editChord;
         updateVisibility();
+        logTiming(now, rawDelta, sessionPersonalBest_, exposure, lapReset, lapCounters);
         if (noticeUntil_ && (!visible_ || GetTickCount64() >= noticeUntil_)) {
             noticeUntil_ = 0;
             ShowWindow(notice_.window, SW_HIDE);
         }
     }
 
+    void logTiming(ULONGLONG now, Seconds rawDelta, Seconds rawBest, RaceExposure exposure,
+                   LapReset reset, const LapCounters& counters) {
+        const auto& timing = displayedTiming();
+        if (timingLog_.path().empty()) return;
+        const auto delta = deltaForDisplay();
+        const auto clock = frame_ ? frame_->currentLap : Seconds{};
+        const int lap = frame_ ? frame_->lap : -1;
+        const int sector = frame_ ? frame_->trackSector : -1;
+        const int lapValid = !frame_ ? -1 : (frame_->valid ? 1 : (frame_->lapInvalid ? 0 : -1));
+        const int lastLapValid = frame_ ? static_cast<int>(frame_->lastLapValid) : -1;
+        const bool runup = frame_ && frame_->beforeTimeAttackLine;
+        const bool widgetVisible = IsWindowVisible(widgets_[1].window) != FALSE;
+        const bool barVisible = widgetVisible && liveDeltaVisible();
+        const bool holdingDelta = !compareLastLap_ && delta && delta != rawDelta;
+        const std::array<int, 23> state{lap, sector, lapValid, demo_, frame_.has_value(), visible_, widgetVisible, barVisible,
+            runup, clock.has_value(), rawBest.has_value(), rawDelta.has_value(), holdingDelta, timing.waitingForLap(),
+            timing.checkingClockReset(), timing.waitingForDelta(), displayOptions_[KeepInvalidDelta], activeProfile_,
+            static_cast<int>(exposure), counters.sessionLaps(), counters.stintLaps(), lastLapValid, compareLastLap_};
+        const bool changed = lastTimingLogState_ != state || lastLoggedCoveringWindow_ != coveringWindow_;
+        if (reset == LapReset::None && !changed && (!frame_ || now < nextTimingLogSample_)) return;
+        lastTimingLogState_ = state;
+        lastLoggedCoveringWindow_ = coveringWindow_;
+        nextTimingLogSample_ = now + 5000;
+
+        std::ostringstream line;
+        line.imbue(std::locale::classic());
+        line << std::fixed << std::setprecision(3);
+        const auto value = [&](const char* key, Seconds seconds) {
+            line << ' ' << key << '=';
+            if (seconds) line << *seconds;
+            else line << "n/a";
+        };
+        if (reset != LapReset::None) line << "reset=" << lapResetNames[static_cast<int>(reset)];
+        else line << (changed ? "change" : "sample");
+        line << " demo=" << demo_ << " profile=" << activeProfile_ << " on_track=" << frame_.has_value()
+             << " hud_visible=" << visible_ << " visibility=" << raceExposureNames[static_cast<int>(exposure)]
+             << " widget_visible=" << widgetVisible << " bar_visible=" << barVisible
+             << " lap=" << lap << " sector=" << sector << " valid=" << lapValid << " runup=" << runup
+             << " last_lap_valid=" << lastLapValid << " session_laps=" << counters.sessionLaps()
+             << " stint_laps=" << counters.stintLaps()
+             << " waiting_clock=" << timing.waitingForLap() << " clock_check=" << timing.checkingClockReset()
+             << " waiting_delta=" << timing.waitingForDelta()
+             << " keep_invalid=" << displayOptions_[KeepInvalidDelta] << " held_delta=" << holdingDelta
+             << " delta_reference=" << (compareLastLap_ ? "last" : "best");
+        if (coveringWindow_) {
+            DWORD pid{};
+            char windowClass[128]{};
+            GetWindowThreadProcessId(coveringWindow_, &pid);
+            GetClassNameA(coveringWindow_, windowClass, static_cast<int>(std::size(windowClass)));
+            line << " covering_process=" << std::quoted(std::filesystem::path(processName(pid)).u8string())
+                 << " covering_class=" << std::quoted(windowClass)
+                 << " overlap=" << coveringSize_.cx << 'x' << coveringSize_.cy;
+        }
+        value("clock", clock);
+        value("sector_clock", frame_ ? timing.sectorClock() : Seconds{});
+        value("best", rawBest);
+        value("raw_delta", rawDelta);
+        value("shown_delta", barVisible ? delta : Seconds{});
+        timingLog_.write(line.str());
+    }
+
+    bool showRaceTraction() const {
+        return frame_ && tractionNotice_.visible(GetTickCount64()) &&
+            (frame_->vehicle.traction >= 0 || frame_->raceInfo.tractionPercent.has_value());
+    }
+
+    bool shouldShowWidget(std::size_t index) const {
+        if (!visible_) return false;
+        if (demo_) return true;
+        if (!displayOptions_[widgetOptions[index]]) return false;
+        const auto& widget = widgets_[index];
+        switch (widget.kind) {
+        case Kind::Delta: return !displayedTiming().waitingForLap() && widget.height > 2;
+        case Kind::LastLap: return previousValidLap(&*frame_).has_value();
+        case Kind::Relative: return edit_ || !relativeDisplay_.rows.empty();
+        case Kind::Damage: return frame_->damage.available();
+        case Kind::Fuel: return frame_->fuel.usageEnabled;
+        case Kind::StartLights: return displayedStartLights() > 0;
+        case Kind::RaceInfo: {
+            const auto& info = frame_->raceInfo;
+            return edit_ || info.currentLapInvalid || info.nextLapInvalid || info.incidentPoints >= 0 || showRaceTraction();
+        }
+        case Kind::Radar: {
+            const auto& radar = frame_->radar;
+            return !displayOptions_[RadarHideEmpty] || std::any_of(radar.cars.begin(), radar.cars.begin() + radar.count,
+                                      [this](const RadarCar& car) { return radarInRange(car); });
+        }
+        default: return true;
+        }
+    }
+
     void updateVisibility() {
         for (std::size_t i = 0; i < widgets_.size(); ++i) {
             auto& widget = widgets_[i];
-            bool show = visible_ && displayOptions_[widgetOptions[i]];
-            if (show && widget.kind == Kind::Fuel) show = frame_->fuel.usageEnabled;
-            if (show && widget.kind == Kind::StartLights) show = displayedStartLights() > 0;
-            if (show && widget.kind == Kind::RaceInfo && !edit_) {
-                const auto& info = frame_->raceInfo;
-                show = info.currentLapInvalid || info.nextLapInvalid || info.incidentPoints >= 0 ||
-                       frame_->vehicle.traction >= 0 || info.tractionPercent.has_value();
-            }
-            if (show && widget.kind == Kind::Radar && displayOptions_[RadarHideEmpty]) {
-                const auto& radar = frame_->radar;
-                show = std::any_of(radar.cars.begin(), radar.cars.begin() + radar.count,
-                                   [this](const RadarCar& car) { return radarInRange(car); });
-            }
+            const bool show = shouldShowWidget(i);
             if (show != (IsWindowVisible(widget.window) != FALSE)) {
                 if (!show && GetCapture() == widget.window) ReleaseCapture();
                 ShowWindow(widget.window, show ? SW_SHOWNOACTIVATE : SW_HIDE);
             }
         }
-        const bool showButton = visible_ && edit_;
+        const bool showButton = visible_ && edit_ && !desktopEditor_;
+        if (!showButton && customizeOpen_ && !desktopEditor_ && !profileDialogOpen_) closeEditor();
         if (showButton == (IsWindowVisible(customize_.window) != FALSE)) return;
         updateWheelHook(showButton);
         if (showButton) showCustomizeButton();
-        else {
-            closeEditor();
-            ShowWindow(customize_.window, SW_HIDE);
-        }
+        else ShowWindow(customize_.window, SW_HIDE);
     }
 
     void showCustomizeButton() {
-        const auto monitor = MonitorFromWindow(widgets_[1].window, MONITOR_DEFAULTTOPRIMARY);
+        const auto anchor = !standaloneDemo_ && raceWindow_ ? raceWindow_ : widgets_[1].window;
+        const auto monitor = MonitorFromWindow(anchor, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO info{};
         info.cbSize = sizeof(info);
         if (!GetMonitorInfoW(monitor, &info)) return;
-        const auto dpi = GetDpiForWindow(widgets_[1].window);
+        const auto dpi = GetDpiForWindow(anchor);
         customize_.scale = dpi ? dpi / 96.0 : 1.0;
         const auto area = info.rcWork;
         const int width = static_cast<int>(std::lround(customize_.width * customize_.scale));
@@ -1089,35 +1777,67 @@ class Hud {
         InvalidateRect(customize_.window, nullptr, FALSE);
     }
 
-    void closeEditor() {
+    void leaveProfileSettings() {
         confirmWidgetReset_ = false;
+        capturingDeltaKey_ = false;
+        radarSoundMenuOpen_ = false;
+        radarPreviewUntil_ = 0;
+        profileMessage_ = nullptr;
+        profilePageOpen_ = true;
         if (editorSlider_ >= 0) {
             editorSlider_ = -1;
             if (GetCapture() == editor_.window) ReleaseCapture();
             saveLayout();
         }
+    }
+
+    void closeEditor() {
+        leaveProfileSettings();
         customizeOpen_ = false;
+        desktopEditor_ = false;
         ShowWindow(editor_.window, SW_HIDE);
         InvalidateRect(customize_.window, nullptr, FALSE);
     }
 
     void showEditor() {
-        const auto monitor = MonitorFromWindow(customize_.window, MONITOR_DEFAULTTOPRIMARY);
+        if (activeProfile_ == 0 && !profilePageOpen_) leaveProfileSettings();
+        const bool opening = !customizeOpen_;
+        if (opening) showActiveProfilePage();
+        const auto anchor = desktopEditor_ ? (opening ? GetForegroundWindow() : editor_.window) : customize_.window;
+        const auto monitor = MonitorFromWindow(anchor, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO info{};
         info.cbSize = sizeof(info);
         if (!GetMonitorInfoW(monitor, &info)) return;
-        const RECT area = info.rcMonitor;
-        editor_.scale = std::min({customize_.scale, double(area.right - area.left) / editor_.width,
+        const RECT area = desktopEditor_ ? info.rcWork : info.rcMonitor;
+        const UINT dpi = desktopEditor_ && anchor ? GetDpiForWindow(anchor) : 0;
+        const double scale = desktopEditor_ ? (dpi ? dpi / 96.0 : 1.0) : customize_.scale;
+        editor_.scale = std::min({scale, double(area.right - area.left) / editor_.width,
                                  double(area.bottom - area.top) / editor_.height});
         const int width = static_cast<int>(std::lround(editor_.width * editor_.scale));
         const int height = static_cast<int>(std::lround(editor_.height * editor_.scale));
-        SetWindowPos(editor_.window, HWND_TOPMOST,
+        constexpr LONG_PTR styleMask = WS_EX_APPWINDOW | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        const auto oldStyle = GetWindowLongPtrW(editor_.window, GWL_EXSTYLE);
+        const auto style = (oldStyle & ~styleMask) | (desktopEditor_ ? WS_EX_APPWINDOW : WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+        if (style != oldStyle) SetWindowLongPtrW(editor_.window, GWL_EXSTYLE, style);
+        SetWindowPos(editor_.window, desktopEditor_ ? HWND_NOTOPMOST : HWND_TOPMOST,
             area.left + (area.right - area.left - width) / 2,
             area.top + (area.bottom - area.top - height) / 2, width, height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | (style != oldStyle ? SWP_FRAMECHANGED : 0));
         customizeOpen_ = true;
+        if (desktopEditor_ && opening) {
+            ShowWindow(editor_.window, SW_RESTORE);
+            SetForegroundWindow(editor_.window);
+        }
         InvalidateRect(editor_.window, nullptr, FALSE);
         InvalidateRect(customize_.window, nullptr, FALSE);
+    }
+
+    void openDesktopProfiles() {
+        if (profileDialogOpen_) return;
+        if (customizeOpen_) closeEditor();
+        desktopEditor_ = true;
+        profilePageOpen_ = true;
+        showEditor();
     }
 
     void refreshEditor() {
@@ -1126,6 +1846,7 @@ class Hud {
     }
 
     COLORREF& editedColor() {
+        if (widgets_[editedWidget_].kind == Kind::PedalInputs) return pedalInputColors_[selectedPedalInputColor_];
         if (editedWidget_ == 4) return pedalColors_[selectedPedalColor_];
         if (editedWidget_ == 3) return tireColors_[selectedTireColor_];
         if (editedWidget_ == 2) return editMotecBackground_ ? motecBackgroundColor_[0] : motecColors_[selectedMotecColor_];
@@ -1133,7 +1854,23 @@ class Hud {
     }
 
     void editSlider(int x) {
-        if (editorSlider_ == motecOpacitySlider) {
+        if (editorSlider_ == radarMinVolumeSlider || editorSlider_ == radarMaxVolumeSlider) {
+            const auto ratio = std::clamp((x - 476) / 236.0, 0.0, 1.0);
+            const int db = radarQuietestDb + static_cast<int>(std::lround(ratio * (radarLoudestDb - radarQuietestDb)));
+            if (editorSlider_ == radarMinVolumeSlider) radarMinDb_ = std::min(db, radarMaxDb_);
+            else radarMaxDb_ = std::max(db, radarMinDb_);
+        } else if (editorSlider_ >= tireFontSliderBase && editorSlider_ < tireFontSliderBase + TireFontCount) {
+            const auto index = editorSlider_ - tireFontSliderBase;
+            const auto& option = tireFontOptions[index];
+            const double ratio = std::clamp((x - 476) / 236.0, 0.0, 1.0);
+            tireFontSizes_[index] = option.minimum + static_cast<int>(std::lround(ratio * (option.maximum - option.minimum)));
+            auto& widget = widgets_[editedWidget_];
+            const int width = tireWidgetWidth();
+            if (widget.width != width) {
+                widget.width = width;
+                place(widget, false);
+            }
+        } else if (editorSlider_ == motecOpacitySlider) {
             motecBackgroundOpacity_ = static_cast<int>(std::clamp(std::lround((x - 476) * 100.0 / 236), 0L, 100L));
         } else if (editorSlider_ == pedalDurationSlider) {
             const double ratio = std::clamp((x - 182) / 212.0, 0.0, 1.0);
@@ -1148,21 +1885,62 @@ class Hud {
             const auto& options = fontOptions[selectedFont_];
             timingFonts_[selectedFont_].size = options.minimum +
                 static_cast<int>(std::lround(ratio * (options.maximum - options.minimum)));
-        } else if (editorSlider_ == shiftToleranceSlider || editorSlider_ == revLimiterWarningSlider) {
+        } else if (editorSlider_ == shiftToleranceSlider || editorSlider_ == revLimiterWarningSlider ||
+                   editorSlider_ == revLimiterFlashSlider) {
             const double ratio = std::clamp((x - 476) / 236.0, 0.0, 1.0);
             const int offset = static_cast<int>(std::lround(ratio * (maxShiftOffset / 25))) * 25;
             if (editorSlider_ == shiftToleranceSlider) shiftTolerance_ = offset;
-            else revLimiterWarning_ = offset;
+            else if (editorSlider_ == revLimiterWarningSlider) revLimiterWarning_ = offset;
+            else revLimiterFlash_ = offset;
         }
         refreshEditor();
     }
 
     void editorPress(int x, int y) {
-        const bool editDelta = editedWidget_ == 1;
-        const bool editRangeColors = editedWidget_ == 3 || (editedWidget_ == 2 && editMotecColors_);
         if (x >= 704 && y < 61) {
             closeEditor();
-        } else if (x >= 18 && x < 147 && y >= 484 && y < 521) {
+            return;
+        }
+        const POINT point{x, y};
+        if (!profilePageOpen_ && PtInRect(&profilePageButton, point)) {
+            leaveProfileSettings();
+            showActiveProfilePage();
+            refreshEditor();
+            return;
+        }
+        if (profilePageOpen_) {
+            profileSettingsPress(point);
+            return;
+        }
+
+        auto& widget = widgets_[editedWidget_];
+        const bool editDelta = editedWidget_ == 1;
+        const bool editPedalInputs = widget.kind == Kind::PedalInputs;
+        const bool editTires = widget.kind == Kind::Tires;
+        const bool editRangeColors = editPedalInputs || (editTires && !editTireFonts_) || (editedWidget_ == 2 && editMotecColors_);
+        if (widget.kind == Kind::Radar && editRadarSound(point)) return;
+        if (editDelta && PtInRect(&bindDeltaKeyButton, point)) {
+            capturingDeltaKey_ = !capturingDeltaKey_;
+            if (capturingDeltaKey_) {
+                wheelButtons_.poll(widgets_.front().window);
+                for (int key = 0; key < static_cast<int>(deltaCaptureKeys_.size()); ++key) {
+                    deltaCaptureKeys_[key] = supportedDeltaKey(key) && keyDown(key);
+                }
+            }
+            refreshEditor();
+            return;
+        }
+        if (editDelta && PtInRect(&clearDeltaKeyButton, point)) {
+            if (deltaSwitchKey_ || deltaWheelButton_) {
+                deltaSwitchKey_ = 0;
+                deltaWheelButton_.reset();
+                capturingDeltaKey_ = deltaSwitchDown_ = compareLastLap_ = false;
+                saveLayout();
+                refreshEditor();
+            }
+            return;
+        }
+        if (x >= 18 && x < 147 && y >= 484 && y < 521) {
             if (!confirmWidgetReset_) {
                 confirmWidgetReset_ = true;
             } else {
@@ -1173,19 +1951,30 @@ class Hud {
         } else if (x >= 12 && x < 154 && y >= 76 && y < 76 + editorTabHeight * static_cast<int>(editorTabs.size())) {
             confirmWidgetReset_ = false;
             editedWidget_ = editorTabs[(y - 76) / editorTabHeight];
+            if (editedWidget_ != 7) radarPreviewUntil_ = 0;
             refreshEditor();
+        } else if (widget.kind == Kind::Relative && adjustRelativeLimit(point)) {
+            return;
         } else if (editedWidget_ == 7 && x >= 178 && x < 443 && y >= 137 && y < 233) {
             const auto option = radarOptions[(y - 137) / 32];
             displayOptions_[option] = !displayOptions_[option];
             saveLayout();
             refreshEditor();
+        } else if (widget.kind == Kind::Radar && x >= 465 && x < 727 &&
+                   (std::abs(y - radarMinVolumeY) <= 12 || std::abs(y - radarMaxVolumeY) <= 12)) {
+            editorSlider_ = y < radarMaxVolumeY - 12 ? radarMinVolumeSlider : radarMaxVolumeSlider;
         } else if (x >= 178 && x < 443 && (editDelta
                     ? y >= deltaOptionTop && y < deltaOptionTop + deltaOptionHeight * static_cast<int>(deltaOptions.size())
-                    : y >= 105 && y < 137)) {
-            const int option = editDelta ? deltaOptions[(y - deltaOptionTop) / deltaOptionHeight]
-                                         : widgetOptions[editedWidget_];
+                    : y >= widgetOptionTop && y < widgetOptionTop + widgetOptionHeight * (editPedalInputs ? 2 : 1))) {
+            int option = widgetOptions[editedWidget_];
+            if (editDelta) option = deltaOptions[(y - deltaOptionTop) / deltaOptionHeight];
+            else if (y >= widgetOptionTop + widgetOptionHeight) option = PedalInputsVertical;
             if (option == TimedSectorsOnly && !displayOptions_[ShowSectors]) return;
             displayOptions_[option] = !displayOptions_[option];
+            if (option == PedalInputsVertical) {
+                sizePedalInputs(widget);
+                place(widget, false);
+            }
             saveLayout();
             updateVisibility();
             refreshEditor();
@@ -1196,6 +1985,15 @@ class Hud {
             refreshEditor();
         } else if (editedWidget_ == 4 && x >= 465 && x < 727 && y >= 225 && y < 333) {
             editorSlider_ = 2 + (y - 225) / 36;
+        } else if (editTires && x >= 454 && x < 738 && y >= 67 && y < 103) {
+            editTireFonts_ = x >= 596;
+            refreshEditor();
+        } else if (editTires && editTireFonts_ && x >= 465 && x < 727 &&
+                   y >= tireFontRowTop && y < tireFontRowTop + tireFontRowHeight * TireFontCount) {
+            const int offset = y - tireFontRowTop;
+            if (offset % tireFontRowHeight >= 23 && offset % tireFontRowHeight < 46) {
+                editorSlider_ = tireFontSliderBase + offset / tireFontRowHeight;
+            }
         } else if (editedWidget_ == 2 && x >= 454 && x < 738 && y >= 67 && y < 103) {
             editMotecBackground_ = x >= 644;
             editMotecColors_ = x >= 550 && !editMotecBackground_;
@@ -1205,14 +2003,16 @@ class Hud {
         } else if (editedWidget_ == 2 && editMotecBackground_ && x >= 465 && x < 727 && y >= 225 && y < 333) {
             editorSlider_ = 2 + (y - 225) / 36;
         } else if (editRangeColors && x >= 454 && x < 738 && y >= 105 && y < 207) {
-            auto& selected = editedWidget_ == 3 ? selectedTireColor_ : selectedMotecColor_;
-            selected = (y - 105) / 34;
+            const int selected = (y - 105) / 34;
+            if (editPedalInputs) selectedPedalInputColor_ = selected;
+            else if (editTires) selectedTireColor_ = selected;
+            else selectedMotecColor_ = selected;
             refreshEditor();
         } else if (editRangeColors && x >= 465 && x < 727 && y >= 225 && y < 333) {
             editorSlider_ = 2 + (y - 225) / 36;
         } else if (editedWidget_ == 2 && !editMotecColors_ && !editMotecBackground_ && x >= 465 && x < 727 &&
-                   ((y >= 130 && y < 165) || (y >= 192 && y < 227))) {
-            editorSlider_ = y < 165 ? shiftToleranceSlider : revLimiterWarningSlider;
+                   ((y >= 130 && y < 165) || (y >= 192 && y < 227) || (y >= 254 && y < 289))) {
+            editorSlider_ = y < 165 ? shiftToleranceSlider : (y < 227 ? revLimiterWarningSlider : revLimiterFlashSlider);
         } else if (editDelta && x >= 454 && x < 738 && y >= 67 && y < 103) {
             editFonts_ = x >= 596;
             refreshEditor();
@@ -1240,7 +2040,166 @@ class Hud {
         }
     }
 
-    void showNotice() {
+    bool adjustRelativeLimit(POINT point) {
+        for (int row = 0; row < static_cast<int>(relativeLimits_.size()); ++row) {
+            const auto minus = relativeCountButton(row, false);
+            const auto plus = relativeCountButton(row, true);
+            const int change = PtInRect(&minus, point) ? -1 : (PtInRect(&plus, point) ? 1 : 0);
+            if (!change) continue;
+            auto& count = relativeLimits_[row];
+            const int updated = std::clamp(count + change, 0, maxRelativeRows);
+            if (updated != count) {
+                count = updated;
+                saveLayout();
+                refreshEditor();
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool editRadarSound(POINT point) {
+        if (PtInRect(&radarSoundSelector, point)) {
+            radarSoundMenuOpen_ = !radarSoundMenuOpen_;
+            refreshEditor();
+            return true;
+        }
+        if (radarSoundMenuOpen_) {
+            radarSoundMenuOpen_ = false;
+            for (int i = 0; i < static_cast<int>(radarSounds::names.size()); ++i) {
+                const auto row = radarSoundRow(i);
+                if (!PtInRect(&row, point)) continue;
+                if (radarTone_ != i) {
+                    radarTone_ = i;
+                    radarPreviewUntil_ = 0;
+                    saveLayout();
+                }
+                refreshEditor();
+                return true;
+            }
+            refreshEditor();
+            return false;
+        }
+        if (PtInRect(&radarSoundPreviewButton, point)) {
+            const auto now = GetTickCount64();
+            radarPreviewUntil_ = now + static_cast<ULONGLONG>(std::max(350, radarSounds::durationMs(radarTone_)));
+            updateRadarSound(now);
+            return true;
+        }
+        return false;
+    }
+
+    void profileFeedback(const wchar_t* message, bool error = false) {
+        profileMessage_ = message;
+        profileError_ = error;
+        refreshEditor();
+    }
+
+    template <typename OpenDialog>
+    auto showProfileDialog(OpenDialog open) {
+        profileDialogOpen_ = true;
+        auto value = open();
+        profileDialogOpen_ = false;
+        return value;
+    }
+
+    void openProfileEditor() {
+        profilePageOpen_ = activeProfile_ == 0;
+        profileMessage_ = nullptr;
+        refreshEditor();
+    }
+
+    bool canToggleTestMode() const { return demo_ || frame_.has_value(); }
+
+    void profileSettingsPress(POINT point) {
+        if (PtInRect(&testModeButton, point)) {
+            if (!canToggleTestMode()) return;
+            if (!demo_) closeEditor();
+            toggleTestMode();
+            return;
+        }
+        if (profileDirectory_.empty()) return;
+
+        const auto profiles = availableProfiles();
+        const int lastPage = lastProfilePage(profiles);
+        profilePage_ = std::clamp(profilePage_, 0, lastPage);
+        if (PtInRect(&previousProfilePageButton, point) && profilePage_ > 0) {
+            --profilePage_;
+            refreshEditor();
+            return;
+        }
+        if (PtInRect(&nextProfilePageButton, point) && profilePage_ < lastPage) {
+            ++profilePage_;
+            refreshEditor();
+            return;
+        }
+        if (PtInRect(&newProfileButton, point)) {
+            const int id = nextProfileId(profiles);
+            if (!id) return;
+            const auto name = showProfileDialog([&] {
+                return profileDialogs::createProfile(editor_.window, defaultProfileName(id));
+            });
+            if (!name) return;
+            if (!createDefaultProfile(id, *name)) {
+                profileFeedback(L"Impossible de créer le profil.", true);
+                return;
+            }
+            editedWidget_ = editorTabs.front();
+            openProfileEditor();
+            return;
+        }
+        const bool copy = PtInRect(&copyProfileButton, point);
+        if (copy || PtInRect(&importProfileButton, point)) {
+            const int id = nextProfileId(profiles);
+            if (!id) return;
+            if (copy) {
+                if (activeProfile_ == 0) return;
+                if (!selectProfile(id, true)) {
+                    profileFeedback(L"Impossible de copier le profil.", true);
+                    return;
+                }
+            } else {
+                const auto source = showProfileDialog([this] { return profileDialogs::chooseImport(editor_.window); });
+                if (!source) return;
+                if (const auto error = importProfile(id, *source)) {
+                    profileFeedback(error, true);
+                    return;
+                }
+            }
+            showActiveProfilePage();
+            profileFeedback(copy ? L"Profil copié." : L"Profil importé.");
+            return;
+        }
+
+        const int start = profilePage_ * profilesPerPage;
+        const int count = std::min(profilesPerPage, static_cast<int>(profiles.size()) - start);
+        for (int row = 0; row < count; ++row) {
+            const auto bounds = profileRow(row);
+            if (!PtInRect(&bounds, point)) continue;
+            const int id = profiles[start + row];
+            if (point.x < 484) {
+                if (id != activeProfile_ && !selectProfile(id, false)) {
+                    profileFeedback(L"Impossible d’ouvrir le profil.", true);
+                    return;
+                }
+                openProfileEditor();
+            } else if (point.x >= 494 && point.x < 602) {
+                const auto name = showProfileDialog([&] { return profileDialogs::rename(editor_.window, profileName(id)); });
+                if (!name) return;
+                if (renameProfile(id, *name)) profileFeedback(L"Profil renommé.");
+                else profileFeedback(L"Impossible de renommer le profil.", true);
+            } else if (point.x >= 613 && point.x < 722) {
+                const auto destination = showProfileDialog([&] { return profileDialogs::chooseExport(editor_.window, profileName(id)); });
+                if (!destination) return;
+                if (exportProfile(id, *destination)) profileFeedback(L"Profil exporté.");
+                else profileFeedback(L"Impossible d’exporter le profil à cet emplacement.", true);
+            }
+            return;
+        }
+    }
+
+    void showNotice(const wchar_t* message = nullptr) {
+        noticeMessage_ = message;
         const auto active = GetForegroundWindow();
         const auto monitor = MonitorFromWindow(active, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO info{};
@@ -1266,17 +2225,78 @@ class Hud {
         canvas.rect(position - 4, y - 6, position + 4, y + 6, white);
     }
 
+    static void drawProfileButton(const Canvas& canvas, const RECT& button, const wchar_t* label,
+                                  bool enabled = true, bool highlighted = false) {
+        canvas.rect(button.left, button.top, button.right, button.bottom,
+                    enabled && highlighted ? RGB(40, 65, 78) : RGB(33, 48, 64));
+        canvas.text((button.left + button.right) / 2, (button.top + button.bottom) / 2, label,
+                    13, enabled ? (highlighted ? accent : white) : muted, true, true);
+    }
+
+    void drawProfileSettings(const Canvas& canvas) const {
+        const auto profiles = availableProfiles();
+        const int lastPage = lastProfilePage(profiles);
+        const int page = std::clamp(profilePage_, 0, lastPage);
+        const int start = page * profilesPerPage;
+        const int count = std::min(profilesPerPage, static_cast<int>(profiles.size()) - start);
+        const bool canAdd = nextProfileId(profiles) != 0;
+        canvas.text(26, 81, L"Profils", 18, white, true);
+        drawProfileButton(canvas, newProfileButton, L"Nouveau profil", canAdd, true);
+        drawProfileButton(canvas, copyProfileButton, L"Copier le profil actif", canAdd && activeProfile_ != 0);
+        drawProfileButton(canvas, importProfileButton, L"Importer…", canAdd);
+        if (profiles.empty() && canAdd) {
+            canvas.text(43, (profileRow(0).top + profileRow(0).bottom) / 2, L"Aucun profil enregistré", 15, muted);
+        }
+        for (int row = 0; row < count; ++row) {
+            const int id = profiles[start + row];
+            const auto bounds = profileRow(row);
+            const bool active = id == activeProfile_;
+            canvas.rect(bounds.left, bounds.top, bounds.right, bounds.bottom, active ? RGB(40, 65, 78) : panel);
+            if (active) canvas.rect(bounds.left, bounds.top, bounds.left + 3, bounds.bottom, accent);
+            const int y = (bounds.top + bounds.bottom) / 2;
+            canvas.text(43, y, profileName(id), 15, active ? accent : white, true,
+                        false, false, L"Segoe UI", 726, true);
+            if (active) canvas.text(452, y, L"Actif", 12, accent, true, true);
+            drawProfileButton(canvas, {494, bounds.top + 3, 602, bounds.bottom - 3}, L"Renommer…");
+            drawProfileButton(canvas, {613, bounds.top + 3, 722, bounds.bottom - 3}, L"Exporter…");
+        }
+        if (profileMessage_) canvas.text(26, 431, profileMessage_, 13, profileError_ ? red : accent);
+        else if (!canAdd) canvas.text(26, 431, profiles.empty() ? L"Profils indisponibles." : L"Limite de 24 profils atteinte.", 13, muted);
+        if (lastPage > 0) {
+            drawProfileButton(canvas, previousProfilePageButton, L"‹", page > 0);
+            drawProfileButton(canvas, nextProfilePageButton, L"›", page < lastPage);
+            canvas.text(649, 431, std::to_wstring(page + 1) + L" / " + std::to_wstring(lastPage + 1),
+                        13, muted, false, true);
+        }
+
+        canvas.rect(26, 462, 734, 528, panel);
+        canvas.text(43, 483, L"Mode test", 16, white, true);
+        const bool canTest = canToggleTestMode();
+        canvas.text(43, 506, canTest ? L"Affiche tous les widgets avec des données simulées." : L"Disponible en piste.", 13, muted);
+        drawProfileButton(canvas, testModeButton, demo_ ? L"Arrêter le test" : L"Lancer le test", canTest, true);
+    }
+
     void drawEditor(const Canvas& canvas) const {
+        const auto& [major, minor, patch] = updater::currentVersion;
+        static const auto versionLabel = L"Version " + std::to_wstring(major) + L"." +
+            std::to_wstring(minor) + L"." + std::to_wstring(patch);
         const bool editDelta = editedWidget_ == 1;
-        canvas.text(20, 28, L"Personnaliser le HUD", 22, white, true);
+        canvas.text(20, 28, profilePageOpen_ ? L"Personnaliser le HUD" : profileName(activeProfile_), 22, white, true,
+                    false, false, L"Segoe UI", 584, true);
+        if (!profilePageOpen_) drawProfileButton(canvas, profilePageButton, L"← Retour aux profils");
+        canvas.text(640, 28, versionLabel, 13, muted, false, true);
         canvas.rect(704, 9, 748, 49, panel);
         canvas.text(726, 28, L"×", 24, white, false, true);
+        if (profilePageOpen_) {
+            drawProfileSettings(canvas);
+            return;
+        }
         canvas.rect(12, 67, 153, 529, panel);
         for (int tab = 0; tab < static_cast<int>(editorTabs.size()); ++tab) {
             const int y = 76 + tab * editorTabHeight;
             const bool active = editedWidget_ == editorTabs[tab];
             if (active) canvas.rect(18, y, 147, y + editorTabHeight - 2, RGB(40, 65, 78));
-            canvas.text(29, y + 20, editorLabels[tab], 15, active ? accent : white, true);
+            canvas.text(29, y + editorTabHeight / 2, editorLabels[tab], 15, active ? accent : white, true);
         }
         if (confirmWidgetReset_) {
             canvas.text(83, 471, L"Réinitialiser le widget ?", 11, white, true, true);
@@ -1289,9 +2309,12 @@ class Hud {
             canvas.text(83, 502, L"Réglages par défaut", 11, white, true, true);
         }
         canvas.text(178, 85, L"Affichage", 18, white, true);
-        for (int row = 0; row < (editDelta ? static_cast<int>(deltaOptions.size()) : 1); ++row) {
-            const int option = editDelta ? deltaOptions[row] : widgetOptions[editedWidget_];
-            const int y = editDelta ? deltaOptionTop + deltaOptionHeight / 2 + row * deltaOptionHeight : 121;
+        const auto& widget = widgets_[editedWidget_];
+        const int rows = editDelta ? static_cast<int>(deltaOptions.size()) : (widget.kind == Kind::PedalInputs ? 2 : 1);
+        for (int row = 0; row < rows; ++row) {
+            const int option = editDelta ? deltaOptions[row] : (row == 0 ? widgetOptions[editedWidget_] : PedalInputsVertical);
+            const int y = editDelta ? deltaOptionTop + deltaOptionHeight / 2 + row * deltaOptionHeight
+                                    : widgetOptionTop + widgetOptionHeight / 2 + row * widgetOptionHeight;
             const bool checked = displayOptions_[option];
             const bool enabled = option != TimedSectorsOnly || displayOptions_[ShowSectors];
             canvas.rect(182, y - 8, 198, y + 8, checked && enabled ? accent : RGB(62, 79, 95));
@@ -1301,7 +2324,6 @@ class Hud {
         }
         canvas.text(178, 252, L"Dimensions", 18, white, true);
         canvas.text(405, 252, L"Molette", 12, muted, false, true);
-        const auto& widget = widgets_[editedWidget_];
         for (int axis = 0; axis < 2; ++axis) {
             const int y = 287 + axis * 38;
             const double scale = axis == 0 ? widget.scale : widget.verticalScale;
@@ -1309,8 +2331,12 @@ class Hud {
             canvas.text(394, y - 2, std::to_wstring(std::lround(100 * scale)) + L" %", 13, muted, false, true);
             drawSlider(canvas, 182, 394, y + 13, (scale - 0.65) / 1.85, accent);
         }
+        if (widget.kind == Kind::Relative) {
+            drawRelativeSettings(canvas);
+            return;
+        }
         canvas.rect(175, 369, 742, 531, panel);
-        canvas.text(188, 388, L"Aperçu", 13, muted, true);
+        canvas.text(editDelta ? 314 : 188, 388, L"Aperçu", 13, muted, true);
         if (editedWidget_ == 7) {
             RadarTelemetry example{};
             example.cars[0] = {3.5f, 6.f};
@@ -1323,11 +2349,37 @@ class Hud {
                 if (displayOptions_[option]) canvas.text(190, y, L"✓", 13, background, true, true);
                 canvas.text(208, y, optionLabels[option], 14, white);
             }
+            canvas.text(454, 85, L"Son du radar", 18, white, true);
+            canvas.rect(radarSoundSelector.left, radarSoundSelector.top, radarSoundSelector.right,
+                        radarSoundSelector.bottom, RGB(40, 65, 78));
+            canvas.text(468, 124, radarSounds::names[radarTone_], 14, white, true);
+            canvas.text(717, 124, radarSoundMenuOpen_ ? L"▴" : L"▾", 15, accent, true, true);
+            drawProfileButton(canvas, radarSoundPreviewButton, L"Écouter au niveau max.");
+            drawRadarLevel(canvas, radarMinVolumeY, L"Niveau minimum", radarMinDb_);
+            drawRadarLevel(canvas, radarMaxVolumeY, L"Niveau maximum", radarMaxDb_);
             drawRadar(canvas.translated(387, 372).rescaled(0.79), example);
+            if (radarSoundMenuOpen_) drawRadarSoundMenu(canvas);
             return;
         }
         if (widget.kind == Kind::RaceInfo) {
-            drawRaceInfo(canvas.translated(283, 391), RaceInformation{true, true, 135, 200, 60.f}, 3, false);
+            drawRaceInfo(canvas.translated(283, 391), RaceInformation{true, true, 135, 200, 60.f}, 3, true, false);
+            return;
+        }
+        if (widget.kind == Kind::Damage) {
+            drawDamage(canvas.translated(341, 401).rescaled(0.84), sampleDamage);
+            return;
+        }
+        if (widget.kind == Kind::PedalInputs) {
+            canvas.text(454, 85, L"Couleurs des barres", 18, white, true);
+            drawRangeColors(canvas, pedalInputColorLabels, pedalInputColors_, selectedPedalInputColor_);
+            const double scale = std::min(1.0, 120.0 / widget.height);
+            const int x = 458 - static_cast<int>(std::lround(widget.width * scale / 2));
+            const int y = 462 - static_cast<int>(std::lround(widget.height * scale / 2));
+            drawPedalInputs(canvas.translated(x, y).rescaled(scale), Pedals{0.36f, 0.07f, false, false, 0.48f});
+            return;
+        }
+        if (widget.kind == Kind::LastLap) {
+            drawLapTime(canvas.translated(320, 396), L"DERNIER TOUR", 93.047f);
             return;
         }
         if (editedWidget_ == 8) {
@@ -1336,7 +2388,7 @@ class Hud {
         }
         if (editedWidget_ == 6) {
             drawGeneral(canvas.translated(296, 401),
-                        VehicleStatus{2, 1, 1, 1, 58.5f, 93.f, BoostState::Ready, BoostState::Idle}, {}, 18, 6);
+                        VehicleStatus{2, 1, 1, headlightsOn, 58.5f, 93.f, BoostState::Ready, BoostState::Idle}, {}, 18, 6, true);
             return;
         }
         if (editedWidget_ == 5) {
@@ -1359,14 +2411,25 @@ class Hud {
                 canvas.text(x + 30, y + 17, pedalColorLabels[i], 11, white);
             }
             drawRgbSliders(canvas, pedalColors_[selectedPedalColor_]);
-            drawPedals(canvas.translated(265, 402));
+            drawTelemetry(canvas.translated(265, 402));
             return;
         }
-        if (editedWidget_ == 3) {
-            canvas.text(454, 85, L"Couleurs de température", 18, white, true);
-            drawRangeColors(canvas, tireColorLabels, tireColors_, selectedTireColor_);
+        if (widget.kind == Kind::Tires) {
+            drawEditorTabs(canvas, L"Couleurs", L"Polices", editTireFonts_);
+            if (editTireFonts_) {
+                for (int i = 0; i < TireFontCount; ++i) {
+                    const auto& option = tireFontOptions[i];
+                    const int y = tireFontRowTop + i * tireFontRowHeight;
+                    canvas.text(476, y + 10, option.label, 14, white);
+                    canvas.text(712, y + 10, std::to_wstring(tireFontSizes_[i]), 13, muted, false, true);
+                    drawSlider(canvas, 476, 712, y + 35,
+                               double(tireFontSizes_[i] - option.minimum) / (option.maximum - option.minimum), accent);
+                }
+            } else {
+                drawRangeColors(canvas, tireColorLabels, tireColors_, selectedTireColor_);
+            }
             canvas.text(454, 344, L"E extérieur   ·   M milieu   ·   I intérieur", 12, muted);
-            drawTires(canvas.translated(315, 379), sampleTires);
+            drawTires(canvas.translated(458 - tireWidgetWidth() / 2, 379), sampleTires);
             return;
         }
         if (editedWidget_ == 2) {
@@ -1374,18 +2437,76 @@ class Hud {
             return;
         }
         if (!editDelta) {
-            canvas.text(320, 416, L"MEILLEUR TOUR · SESSION", 11, white, true);
-            canvas.text(320, 447, L"1:32.614", 30, white, true);
+            drawLapTime(canvas.translated(306, 396), L"MEILLEUR TOUR PERSONNEL", 93.214f);
             return;
         }
         drawEditorTabs(canvas, L"Couleurs", L"Polices", editFonts_);
         if (editFonts_) drawTimingFonts(canvas);
         else drawDeltaColors(canvas);
+        drawDeltaShortcutSettings(canvas);
         Frame example{};
         example.delta = !editFonts_ && selectedColor_ == Loss ? 0.425f : -0.425f;
-        example.personalBest = example.previousLap = 92.614f;
+        example.personalBest = 92.614f;
+        example.previousLap = 93.214f;
+        example.lastLapValid = true;
         const std::array<Sector, 3> sample{{{30.871f, Pace::Gain}, {25.918f, Pace::Record}, {35.825f}}};
-        drawDelta(canvas.translated(314, 392), &example, sample);
+        drawDelta(canvas.translated(314, 392), &example, sample, true, false, example.delta,
+                  compareLastLap_ ? example.previousLap : example.personalBest);
+    }
+
+    void drawRadarSoundMenu(const Canvas& canvas) const {
+        const auto first = radarSoundRow(0);
+        const auto last = radarSoundRow(static_cast<int>(radarSounds::names.size()) - 1);
+        canvas.rect(first.left - 1, first.top - 1, last.right + 1, last.bottom + 1, RGB(62, 79, 95));
+        for (int i = 0; i < static_cast<int>(radarSounds::names.size()); ++i) {
+            const auto row = radarSoundRow(i);
+            const bool selected = i == radarTone_;
+            const int y = (row.top + row.bottom) / 2;
+            canvas.rect(row.left, row.top, row.right, row.bottom, selected ? RGB(40, 65, 78) : background);
+            canvas.text(468, y, radarSounds::names[i], 13, selected ? accent : white, selected);
+            if (selected) canvas.text(716, y, L"✓", 12, accent, true, true);
+        }
+    }
+
+    static void drawRadarLevel(const Canvas& canvas, int y, const wchar_t* label, int db) {
+        canvas.text(476, y - 21, label, 14, white);
+        canvas.text(694, y - 21, std::to_wstring(db) + L" dBFS", 13, muted, false, true);
+        drawSlider(canvas, 476, 712, y, double(db - radarQuietestDb) / (radarLoudestDb - radarQuietestDb), accent);
+    }
+
+    void drawDeltaShortcutSettings(const Canvas& canvas) const {
+        canvas.text(188, 388, L"Raccourci du delta", 13, muted, true);
+        canvas.text(188, 409, capturingDeltaKey_ ? L"Clavier ou volant" :
+                    (compareLastLap_ ? L"Dernier tour valide" : L"Meilleur tour perso"), 11, white);
+        std::wstring label = L"Associer une touche";
+        if (capturingDeltaKey_) label = L"Annuler";
+        else if (deltaWheelButton_) label = L"Bouton " + std::to_wstring(deltaWheelButton_->index + 1);
+        else if (deltaSwitchKey_) label = deltaKeyName(deltaSwitchKey_);
+        canvas.rect(bindDeltaKeyButton.left, bindDeltaKeyButton.top, bindDeltaKeyButton.right, bindDeltaKeyButton.bottom,
+                    RGB(40, 65, 78));
+        canvas.text(246, 440, label, 13, accent, true, true, false, L"Segoe UI", 108);
+        drawProfileButton(canvas, clearDeltaKeyButton, L"Effacer", deltaSwitchKey_ || deltaWheelButton_);
+        if (deltaWheelButton_ && !capturingDeltaKey_) {
+            const auto& name = deltaWheelButton_->deviceName;
+            canvas.text(188, 505, name.empty() ? L"Volant / contrôleur" : name, 11, muted, false,
+                        false, false, L"Segoe UI", 232, true);
+        }
+    }
+
+    void drawRelativeSettings(const Canvas& canvas) const {
+        for (int row = 0; row < static_cast<int>(relativeLimits_.size()); ++row) {
+            const int count = relativeLimits_[row];
+            const auto minus = relativeCountButton(row, false);
+            const auto plus = relativeCountButton(row, true);
+            const int centerY = (minus.top + minus.bottom) / 2;
+            canvas.text(182, centerY, relativeLimitLabels[row], 14, white, true);
+            drawProfileButton(canvas, minus, L"−", count > 0);
+            drawProfileButton(canvas, plus, L"+", count < maxRelativeRows);
+            canvas.text((minus.right + plus.left) / 2, centerY, std::to_wstring(count), 16, accent, true, true);
+        }
+        canvas.rect(454, 67, 742, 531, panel);
+        canvas.text(469, 88, L"Aperçu", 13, muted, true);
+        drawRelative(canvas.translated(459, 105).rescaled(0.72), relativePreview());
     }
 
     static void drawEditorTabs(const Canvas& canvas, const wchar_t* left, const wchar_t* right, bool selectRight) {
@@ -1424,13 +2545,20 @@ class Hud {
             canvas.text(476, 181, L"Alerte avant le rupteur", 13, white);
             canvas.text(702, 181, std::to_wstring(revLimiterWarning_) + L" tr/min", 13, red, false, true);
             drawSlider(canvas, 476, 712, 208, revLimiterWarning_ / double(maxShiftOffset), red);
-            canvas.text(476, 242, L"Le rouge du rupteur est prioritaire.", 13, muted);
+            canvas.text(476, 243, L"Rouge clignotant", 13, white);
+            canvas.text(702, 243, std::to_wstring(revLimiterFlash_) + L" tr/min", 13, red, false, true);
+            drawSlider(canvas, 476, 712, 270, revLimiterFlash_ / double(maxShiftOffset), red);
+            canvas.text(476, 306, L"Les alertes sont réglées avant le rupteur.", 13, muted);
         }
         Frame example{};
         example.gear = 4;
         example.engineRpm = previewRpm;
         example.speedKmh = 186.f;
-        example.maxEngineRpm = std::max(9000.f, previewRpm + revLimiterWarning_ + 100.f);
+        example.maxEngineRpm = std::max(9000.f, previewRpm + std::max(revLimiterWarning_, revLimiterFlash_) + 100.f);
+        if (selected == 0) {
+            example.maxEngineRpm = 9000.f;
+            example.engineRpm = *example.maxEngineRpm - revLimiterFlash_;
+        }
         example.shiftRpm = target;
         drawMotec(canvas.translated(351, 380), &example, true);
     }
@@ -1492,57 +2620,81 @@ class Hud {
         }
     }
 
-    DeltaLayout deltaLayout(const std::array<Sector, 3>& cards) const {
+    const LapTiming& displayedTiming() const { return demo_ ? demoTiming_ : timing_; }
+
+    Seconds deltaForDisplay() const {
+        return compareLastLap_ ? lastLapComparison_.delta : (frame_ ? frame_->delta : Seconds{});
+    }
+
+    bool liveDeltaVisible() const {
+        if (compareLastLap_) return lastLapComparison_.delta.has_value() && !displayedTiming().checkingClockReset();
+        return demo_ || !displayedTiming().restarted() || (frame_ && frame_->delta);
+    }
+
+    DeltaLayout currentDeltaLayout() const {
+        return deltaLayout(frame_ ? &*frame_ : nullptr, cards_, liveDeltaVisible(), displayedTiming().firstLapAfterReset());
+    }
+
+    DeltaLayout deltaLayout(const Frame* frame, const std::array<Sector, 3>& cards,
+                            bool showLive, bool freshSectorsOnly) const {
         const int deltaSize = timingFonts_[DeltaFont].size;
         DeltaLayout layout{2 + deltaSize / 2, deltaSize + 6, deltaSize + 19};
-        int rowTop = layout.barBottom;
+        int rowTop = showLive ? layout.barBottom : 0;
         const auto addRow = [&](FontRole role) {
             const int size = timingFonts_[role].size;
             const int center = rowTop + (size + 5) / 2;
             rowTop += size + 5;
             return center;
         };
-        if (displayOptions_[ShowSectors] && (!displayOptions_[TimedSectorsOnly] ||
-            std::any_of(cards.begin(), cards.end(), [](const Sector& sector) { return sector.time.has_value(); }))) {
+        const bool showUnavailable = !freshSectorsOnly && !displayOptions_[TimedSectorsOnly];
+        if (displayOptions_[ShowSectors] && std::any_of(cards.begin(), cards.end(), [showUnavailable](const Sector& sector) {
+            return sector.time || sector.pace == Pace::Invalid || (sector.active && showUnavailable);
+        })) {
             layout.sectorY = addRow(SectorFont);
         }
-        if (displayOptions_[ShowEstimate]) layout.estimateY = addRow(EstimateFont);
-        if (displayOptions_[ShowLast]) layout.lastY = addRow(LastLapFont);
+        if (showLive && displayOptions_[ShowEstimate]) layout.estimateY = addRow(EstimateFont);
+        if (displayOptions_[ShowLast] && previousValidLap(frame)) {
+            layout.lastY = addRow(LastLapFont);
+        }
         layout.height = rowTop + 2;
         return layout;
     }
 
-    void drawDelta(const Canvas& canvas, const Frame* frame, const std::array<Sector, 3>& cards) const {
+    void drawDelta(const Canvas& canvas, const Frame* frame, const std::array<Sector, 3>& cards,
+                   bool showLive, bool freshSectorsOnly, Seconds delta, Seconds referenceTime) const {
         const int w = widgets_[1].width;
-        const auto layout = deltaLayout(cards);
-        const auto delta = frame ? frame->delta : Seconds{};
-        const auto color = !delta || *delta == 0 ? deltaColors_[Text] : (*delta < 0 ? deltaColors_[Gain] : deltaColors_[Loss]);
-        const auto& deltaFont = timingFonts_[DeltaFont];
-        canvas.text(w / 2, layout.deltaY, timeText(delta, true), deltaFont.size, color, true, true, true,
-                    fontFamilies[deltaFont.family], w - 6);
-        const double center = w / 2.0;
-        canvas.rect(0, layout.barBottom - 2, w, layout.barBottom, deltaColors_[Track]);
-        if (delta && *delta != 0) {
-            const double fraction = std::clamp(*delta / 2.0, -1.0, 1.0);
-            const double edge = center - fraction * center;
-            canvas.rect(std::min(center, edge), layout.barTop, std::max(center, edge), layout.barBottom, color);
+        const auto layout = deltaLayout(frame, cards, showLive, freshSectorsOnly);
+        if (showLive) {
+            const auto color = !delta || *delta == 0 ? deltaColors_[Text] : (*delta < 0 ? deltaColors_[Gain] : deltaColors_[Loss]);
+            const auto& deltaFont = timingFonts_[DeltaFont];
+            canvas.text(w / 2, layout.deltaY, timeText(delta, true), deltaFont.size, color, true, true, true,
+                        fontFamilies[deltaFont.family], w - 6);
+            const double center = w / 2.0;
+            canvas.rect(0, layout.barBottom - 2, w, layout.barBottom, deltaColors_[Track]);
+            if (delta && *delta != 0) {
+                const double fraction = std::clamp(*delta / 2.0, -1.0, 1.0);
+                const double edge = center - fraction * center;
+                canvas.rect(std::min(center, edge), layout.barTop, std::max(center, edge), layout.barBottom, color);
+            }
+            canvas.rect(center, layout.barTop, center + 1, layout.barBottom, deltaColors_[Text]);
         }
-        canvas.rect(center, layout.barTop, center + 1, layout.barBottom, deltaColors_[Text]);
         constexpr std::array sectorNames{L"S1: ", L"S2: ", L"S3: "};
         const auto& sectorFont = timingFonts_[SectorFont];
         const int cellWidth = w / static_cast<int>(sectorNames.size());
+        const bool showUnavailable = !freshSectorsOnly && !displayOptions_[TimedSectorsOnly];
         for (std::size_t i = 0; layout.sectorY >= 0 && i < cards.size(); ++i) {
-            const auto [time, pace] = cards[i];
-            if (!time && displayOptions_[TimedSectorsOnly]) continue;
+            const auto [time, pace, active] = cards[i];
+            if (!time && pace != Pace::Invalid && !(active && showUnavailable)) continue;
             const int x = static_cast<int>(i) * cellWidth + cellWidth / 2;
-            const auto sectorColor = pace == Pace::Record ? deltaColors_[Record] : (pace == Pace::Gain ? deltaColors_[SectorGain] : deltaColors_[Text]);
+            const auto sectorColor = pace == Pace::Invalid ? red : pace == Pace::Record ? deltaColors_[Record]
+                : pace == Pace::Gain ? deltaColors_[SectorGain] : deltaColors_[Text];
             canvas.text(x, layout.sectorY, sectorNames[i] + timeText(time), sectorFont.size,
                         sectorColor, true, true, true, fontFamilies[sectorFont.family], cellWidth - 4);
         }
         Seconds estimate;
-        const auto last = frame ? frame->previousLap : Seconds{};
+        const auto last = previousValidLap(frame);
         const auto personal = frame ? frame->personalBest : Seconds{};
-        if (delta && personal) estimate = positive(*personal + *delta);
+        if (delta && referenceTime) estimate = positive(*referenceTime + *delta);
         const bool personalRecord = last && personal && std::abs(*last - *personal) < 0.0005f;
         const auto drawLine = [&](FontRole role, int y, const wchar_t* label, Seconds value, COLORREF color) {
             const auto& font = timingFonts_[role];
@@ -1575,7 +2727,12 @@ class Hud {
         const float target = canUpshift ? frame->advisedShiftRpm.value_or(fallback) : 0.f;
         const bool aboveTarget = rpm && target > 0 && *rpm > target + shiftTolerance_;
         const bool nearTarget = rpm && target > 0 && *rpm >= std::max(0.f, target - shiftTolerance_);
-        const bool nearLimiter = rpm && maximum && *rpm >= std::max(0.f, *maximum - revLimiterWarning_);
+        const auto reachedLimiterWarning = [rpm, maximum](int offset) {
+            return rpm && maximum && *rpm >= std::max(0.f, *maximum - offset);
+        };
+        const bool flashing = reachedLimiterWarning(revLimiterFlash_);
+        const bool nearLimiter = flashing || reachedLimiterWarning(revLimiterWarning_);
+        const bool dimmed = flashing && !motecFlashOn_;
         const bool showRed = nearLimiter || aboveTarget;
         const auto lit = nearLimiter ? red
             : motecColors_[aboveTarget ? MotecExceeded : (nearTarget ? MotecApproach : MotecNormal)];
@@ -1585,13 +2742,13 @@ class Hud {
             const double start = (i + 0.12) / segments;
             const double end = (i + 0.88) / segments;
             canvas.arcSegment(center, baseline, 75, 91, start, end, RGB(51, 66, 82));
-            if (progress > start) canvas.arcSegment(center, baseline, 75, 91, start, std::min(end, progress), lit);
+            if (!dimmed && progress > start) canvas.arcSegment(center, baseline, 75, 91, start, std::min(end, progress), lit);
         }
         std::wstring gearLabel = L"—";
         if (gear) gearLabel = *gear == -1 ? L"R" : (*gear == 0 ? L"N" : std::to_wstring(*gear));
-        canvas.text(center, 74, gearLabel, 61, showRed ? lit : white, true, true, true);
+        canvas.text(center, 74, gearLabel, 61, !dimmed && showRed ? lit : white, true, true, true);
         const auto rpmLabel = rpm ? std::to_wstring(std::lround(*rpm)) + L"  tr/min" : L"—  tr/min";
-        canvas.text(center, 115, rpmLabel, 15, showRed || nearTarget ? lit : white, true, true, true);
+        canvas.text(center, 115, rpmLabel, 15, !dimmed && (showRed || nearTarget) ? lit : white, true, true, true);
         const auto speed = frame ? frame->speedKmh : std::nullopt;
         const auto speedLabel = speed ? std::to_wstring(std::lround(*speed)) : L"—";
         canvas.text(center, 132, speedLabel + L" km/h", 12, white, true, true, true);
@@ -1606,10 +2763,17 @@ class Hud {
     }
 
     static COLORREF temperatureColor(std::optional<float> temperature, std::optional<float> cold,
-                                     std::optional<float> hot, const std::array<COLORREF, 3>& colors) {
+                                     std::optional<float> hot, const std::array<COLORREF, 3>& colors,
+                                     float transition = 0.f) {
         if (!temperature || !cold || !hot) return muted;
-        if (*temperature < *cold) return colors[TireCold];
-        if (*temperature > *hot) return colors[TireHot];
+        if (*temperature < *cold) {
+            if (transition <= 0.f) return colors[TireCold];
+            return mixColor(colors[TireInRange], colors[TireCold], std::min(1.f, (*cold - *temperature) / transition));
+        }
+        if (*temperature > *hot) {
+            if (transition <= 0.f) return colors[TireHot];
+            return mixColor(colors[TireInRange], colors[TireHot], std::min(1.f, (*temperature - *hot) / transition));
+        }
         return colors[TireInRange];
     }
 
@@ -1622,35 +2786,40 @@ class Hud {
         constexpr std::array rightBands{L"I ", L"M ", L"E "};
         constexpr auto rubber = RGB(19, 30, 39);
         constexpr auto dustRed = RGB(249, 52, 70);
+        constexpr float tireTransitionCelsius = 15.f;
+        const int columnWidth = tireColumnWidth();
+        const int tireWidth = 3 * columnWidth + 10;
         for (std::size_t index = 0; index < tires.size(); ++index) {
             const bool right = index % 2 != 0;
             const bool front = index < 2;
-            const auto tireCanvas = canvas.translated(right ? 171 : 53, front ? 17 : 78);
+            const auto tireCanvas = canvas.translated(right ? 71 + tireWidth : 53, front ? 17 : 78);
             const auto& tire = tires[index];
             const auto& labels = right ? rightBands : leftBands;
             const auto rim = mixColor(rubber, dustRed, tire.dust.value_or(0.f));
-            tireCanvas.roundedRect(0, 0, 100, 51, 9, rim);
-            tireCanvas.roundedRect(3, 3, 97, 48, 6, rubber);
+            tireCanvas.roundedRect(0, 0, tireWidth, 51, 9, rim);
+            tireCanvas.roundedRect(3, 3, tireWidth - 3, 48, 6, rubber);
             for (std::size_t band = 0; band < tire.tread.size(); ++band) {
-                const int x = 5 + static_cast<int>(band) * 30;
+                const int x = 5 + static_cast<int>(band) * columnWidth;
                 const auto temperature = tire.tread[band];
-                const auto color = temperatureColor(temperature, tire.cold, tire.hot, tireColors_);
-                tireCanvas.rect(x, 6, x + 29, 45, mixColor(rubber, color, 0.38f));
-                tireCanvas.text(x + 14, front ? -9 : 62, std::wstring(labels[band]) + temperatureText(temperature),
-                                10, color, true, true, true);
+                const auto color = temperatureColor(temperature, tire.cold, tire.hot, tireColors_, tireTransitionCelsius);
+                tireCanvas.rect(x, 6, x + columnWidth - 1, 45, mixColor(rubber, color, 0.38f));
+                tireCanvas.text(x + columnWidth / 2, front ? -9 : 62, std::wstring(labels[band]) + temperatureText(temperature),
+                                tireFontSizes_[TireTemperatureFont], color, true, true, true, L"Segoe UI", columnWidth - 1);
             }
             wchar_t pressure[32] = L"— kPa";
             if (tire.pressure) swprintf_s(pressure, L"%.1f kPa", *tire.pressure);
-            tireCanvas.text(50, 19, pressure, 17, white, true, true, true);
-            const auto wearText = tire.wear ? std::to_wstring(std::lround(*tire.wear * 100.f)) + L" %" : L"—";
-            tireCanvas.text(50, 37, L"Usure " + wearText, 10, white, true, true, true);
+            tireCanvas.text(tireWidth / 2, 19, pressure, tireFontSizes_[TirePressureFont], white, true, true, true,
+                            L"Segoe UI", tireWidth - 10);
+            const auto remaining = tire.remaining ? std::to_wstring(std::lround(*tire.remaining * 100.f)) + L" %" : L"—";
+            tireCanvas.text(tireWidth / 2, 37, remaining, tireFontSizes_[TireRemainingFont], white, true, true, true);
 
             const auto brakeColor = temperatureColor(tire.brakeTemp, tire.brakeCold, tire.brakeHot, defaultTireColors);
-            const int brakeX = right ? 126 : -26;
-            const int railX = right ? 105 : -9;
+            const int brakeX = right ? tireWidth + 26 : -26;
+            const int railX = right ? tireWidth + 5 : -9;
             tireCanvas.roundedRect(railX, 11, railX + 4, 40, 3, brakeColor);
             tireCanvas.text(brakeX, 17, L"FREIN", 9, muted, true, true, true);
-            tireCanvas.text(brakeX, 33, temperatureText(tire.brakeTemp), 13, brakeColor, true, true, true);
+            tireCanvas.text(brakeX, 33, temperatureText(tire.brakeTemp), tireFontSizes_[TireBrakeFont], brakeColor,
+                            true, true, true, L"Segoe UI", 46);
         }
     }
 
@@ -1686,7 +2855,64 @@ class Hud {
         }
     }
 
-    static void drawRaceInfo(const Canvas& canvas, const RaceInformation& info, int traction, bool active) {
+    void drawRelative(const Canvas& canvas, const RelativeDisplay& display) const {
+        const int rows = std::max(1, static_cast<int>(display.rows.size()));
+        canvas.roundedRect(0, 0, relativeWidth, relativeHeaderHeight + rows * relativeRowHeight, 7, background);
+        canvas.text(11, 14, L"RELATIF", 12, accent, true);
+        canvas.text(345, 14, L"Écart", 12, muted, true, true);
+        if (display.rows.empty()) {
+            canvas.text(11, relativeHeaderHeight + relativeRowHeight / 2, L"En attente des pilotes", 12, muted);
+            return;
+        }
+        int top = relativeHeaderHeight;
+        for (const auto& row : display.rows) {
+            const int y = top + relativeRowHeight / 2;
+            const COLORREF color = row.lapStatus == RelativeLapStatus::LappingPlayer ? red :
+                (row.lapStatus == RelativeLapStatus::LappedByPlayer ? lappedDriverColor : (row.player ? accent : white));
+            canvas.rect(2, top, relativeWidth - 2, top + relativeRowHeight - 1, row.player ? RGB(40, 65, 78) : panel);
+            if (color != white) canvas.rect(2, top, 5, top + relativeRowHeight - 1, color);
+            canvas.text(19, y, row.position > 0 ? std::to_wstring(row.position) : L"—", 13, color, true, true);
+            const COLORREF classBackground = row.classStatus == RelativeClassStatus::Higher ? RGB(139, 38, 53) :
+                (row.classStatus == RelativeClassStatus::Lower ? RGB(31, 74, 128) : background);
+            canvas.roundedRect(35, top + 2, 103, top + 22, 4, classBackground);
+            if (!canvas.classLogo(relativeClassLogos_, row.classId, 39, top + 3, 60, 18)) {
+                canvas.text(69, y, relativeClassLabel(row.classId), 11, white, true, true, false, L"Segoe UI", 62, true);
+            }
+            canvas.text(114, y, row.name, 14, color, row.player, false, false, L"Segoe UI", 380, true);
+            std::wstring gap = row.player ? L"VOUS" : L"—";
+            if (row.gapSeconds) {
+                const float value = *row.gapSeconds;
+                wchar_t text[24]{};
+                swprintf_s(text, L"%ls%ls%.1f s", row.approximate ? L"~" : L"", std::signbit(value) ? L"−" : L"+", std::abs(value));
+                gap = text;
+            }
+            canvas.text(345, y, gap, 13, color, true, true, false, L"Segoe UI", 74);
+            top += relativeRowHeight;
+        }
+    }
+
+    static void drawDamage(const Canvas& canvas, const VehicleDamage& damage) {
+        constexpr std::array labels{L"Moteur", L"Transmission", L"Aérodynamique", L"Suspension"};
+        constexpr COLORREF amber = RGB(255, 202, 92);
+        const std::array amounts{damage.engine, damage.transmission, damage.aerodynamics, damage.suspension};
+        canvas.roundedRect(0, 0, damageWidth, damageHeight, 7, background);
+        canvas.text(11, 14, L"DÉGÂTS", 12, accent, true);
+        for (int row = 0; row < static_cast<int>(amounts.size()); ++row) {
+            const int top = damageHeaderHeight + row * damageRowHeight;
+            const int y = top + damageRowHeight / 2;
+            const auto amount = amounts[row];
+            const COLORREF color = !amount ? muted : (*amount >= 0.4f ? red : (*amount > 0.f ? amber : green));
+            canvas.rect(2, top, damageWidth - 2, top + damageRowHeight - 1, panel);
+            canvas.text(11, y, labels[row], 13, white);
+            canvas.rect(139, y - 2, 220, y + 2, RGB(54, 72, 90));
+            if (amount) canvas.rect(139, y - 2, 139 + *amount * 81, y + 2, color);
+            canvas.text(249, y, amount ? std::to_wstring(std::lround(*amount * 100.f)) + L" %" : L"—",
+                        13, color, true, true);
+        }
+    }
+
+    static void drawRaceInfo(const Canvas& canvas, const RaceInformation& info, int traction,
+                             bool showTraction, bool active) {
         constexpr COLORREF amber = RGB(255, 221, 72);
         constexpr COLORREF blue = RGB(89, 177, 255);
         int y = 0;
@@ -1699,7 +2925,7 @@ class Hud {
         };
         if (info.currentLapInvalid) row(L"Ce tour ne comptera pas", amber, true);
         if (info.nextLapInvalid) row(L"Prochain tour non comptabilisé", amber, true);
-        if (traction >= 0 || info.tractionPercent) {
+        if (showTraction) {
             std::wstring label = L"Contrôle de traction : ";
             if (traction >= 0) label += std::to_wstring(traction);
             if (info.tractionPercent) {
@@ -1716,7 +2942,8 @@ class Hud {
         if (y == 0) row(L"Informations de course", blue);
     }
 
-    static void drawGeneral(const Canvas& canvas, const VehicleStatus& data, const Pedals& aids, int laps, int stint) {
+    static void drawGeneral(const Canvas& canvas, const VehicleStatus& data, const Pedals& aids, int laps, int stint,
+                            bool lightsLit) {
         constexpr auto blue = RGB(89, 177, 255);
         constexpr auto amber = RGB(255, 221, 72);
         canvas.roundedRect(0, 0, 324, 128, 8, background);
@@ -1735,9 +2962,12 @@ class Hud {
         const auto temperature = data.engineTemperature
             ? std::to_wstring(std::lround(*data.engineTemperature)) + L" °C" : L"—";
         canvas.text(82, 51, L"Moteur  " + temperature, 14, data.engineTemperature ? white : muted, true, true);
-        const bool lightsOn = data.headlights == 1 || data.headlights == 2;
-        const wchar_t* lights = data.headlights < 0 ? L"Feux  —" : (lightsOn ? L"Feux  allumés" : L"Feux  éteints");
-        canvas.text(244, 51, lights, 14, lightsOn ? blue : muted, true, true);
+        const auto icon = canvas.translated(226, 41);
+        const COLORREF lamp = lightsLit ? blue : RGB(92, 111, 130);
+        icon.roundedRect(17, 0, 35, 20, 19, lamp);
+        icon.roundedRect(19, 2, 33, 18, 16, panel);
+        icon.rect(17, 2, 19, 18, lamp);
+        for (int y : {5, 10, 15}) icon.line(12, y, 2, y + 2, 2, lamp);
         const auto boost = [&](int x, const wchar_t* label, BoostState state) {
             const wchar_t* suffix = L" —";
             COLORREF color = muted;
@@ -1793,8 +3023,42 @@ class Hud {
         row(data.energy, L"V.E. (%)", 96);
     }
 
-    void drawPedals(const Canvas& canvas) const {
-        canvas.roundedRect(0, 0, 380, 122, 10, background);
+    static void drawLapTime(const Canvas& canvas, const wchar_t* label, Seconds value) {
+        canvas.text(14, 20, label, 11, white, true, false, true);
+        canvas.text(14, 49, timeText(value), 30, white, true, false, true);
+    }
+
+    void drawPedalInputs(const Canvas& canvas, const Pedals& pedals) const {
+        constexpr int barLeft = 54, barRight = pedalInputsWidth - 4;
+        constexpr int barTop = 29, barBottom = verticalPedalHeight - 5;
+        constexpr COLORREF pedalBackground = RGB(13, 16, 20);
+        const std::array levels{pedals.throttle, pedals.brake, pedals.clutch};
+        for (int i = 0; i < static_cast<int>(levels.size()); ++i) {
+            const double fill = levels[i].value_or(0.f);
+            const auto text = levels[i] ? std::to_wstring(std::lround(fill * 100)) : L"—";
+            const auto color = pedalInputColors_[i] == transparentKey ? RGB(1, 0, 2) : pedalInputColors_[i];
+            if (displayOptions_[PedalInputsVertical]) {
+                const int x = i * (pedalColumnWidth + pedalRowGap);
+                canvas.rect(x, 0, x + pedalColumnWidth, verticalPedalHeight, pedalBackground);
+                canvas.rect(x + 5, barTop, x + pedalColumnWidth - 5, barBottom, RGB(27, 34, 41));
+                if (fill > 0) {
+                    canvas.rect(x + 5, barBottom - fill * (barBottom - barTop), x + pedalColumnWidth - 5, barBottom, color);
+                }
+                canvas.text(x + pedalColumnWidth / 2, 15, text, 18, white, true, true, false,
+                            L"Segoe UI", pedalColumnWidth - 4);
+            } else {
+                const int y = i * (pedalRowHeight + pedalRowGap);
+                canvas.rect(0, y, pedalInputsWidth, y + pedalRowHeight, pedalBackground);
+                if (fill > 0) {
+                    canvas.rect(barLeft, y + 4, barLeft + fill * (barRight - barLeft), y + pedalRowHeight - 4, color);
+                }
+                canvas.text(28, y + pedalRowHeight / 2, text, 18, white, true, true);
+            }
+        }
+    }
+
+    void drawTelemetry(const Canvas& canvas) const {
+        canvas.roundedRect(0, 0, pedalGraphWidth, pedalGraphHeight, 10, background);
         canvas.text(15, 14, L"Accélérateur", 12, pedalColors_[ThrottleColor], true);
         canvas.text(120, 14, L"Frein", 12, pedalColors_[BrakeColor], true);
         canvas.text(208, 14, L"TC", 11, pedalColors_[TractionColor], true);
@@ -1826,8 +3090,11 @@ class Hud {
         GetClientRect(widget.window, &client);
         const auto buffer = CreateCompatibleDC(target);
         const bool solid = !isWidget(widget.kind);
-        const bool smooth = widget.kind == Kind::Motec || widget.kind == Kind::Delta;
-        const int factor = smooth ? 3 : 1;
+        const bool graphicsOnly = widget.kind == Kind::StartLights || (widget.kind == Kind::Radar && displayOptions_[RadarRound]);
+        const bool smooth = !solid && !graphicsOnly;
+        const int minimum = widget.kind == Kind::Motec || widget.kind == Kind::Delta ? 3 : 2;
+        const double scale = std::max(double(client.right) / widget.width, double(client.bottom) / widget.height);
+        const int factor = smooth ? std::clamp(static_cast<int>(std::ceil(scale)) + 1, minimum, 4) : 1;
         const SIZE original{widget.width * factor, widget.height * factor};
         void* samples = nullptr;
         const auto bitmap = smooth ? dib32(target, original, &samples)
@@ -1846,40 +3113,49 @@ class Hud {
         canvas.rect(0, 0, w, h, solid ? background : transparentKey);
         if (widget.kind == Kind::Customize) {
             canvas.rect(0, 0, 3, h, accent);
-            canvas.text(14, h / 2, L"Personnaliser le HUD", 14, white, true);
+            canvas.text(14, h / 2, demo_ ? L"Personnaliser · Mode test" : L"Personnaliser le HUD", 14, white, true);
             canvas.text(w - 18, h / 2, customizeOpen_ ? L"−" : L"+", 19, accent, true, true);
         } else if (widget.kind == Kind::Editor) {
             drawEditor(canvas);
         } else if (widget.kind == Kind::Notice) {
             canvas.text(w / 2, h / 2,
-                        edit_ ? L"Widgets déverrouillés · Glisser avec le clic gauche"
-                              : L"Widgets verrouillés · Ctrl + Maj + Alt + L",
-                        17, white, true, true);
+                        noticeMessage_ ? noticeMessage_ : (edit_ ? L"Widgets déverrouillés · Glisser avec le clic gauche"
+                                                               : L"Widgets verrouillés · Ctrl + Maj + Alt + L"),
+                        17, white, true, true, false, L"Segoe UI", w - 24);
         } else if (widget.kind == Kind::Best) {
-            canvas.text(14, 20, L"MEILLEUR TOUR · SESSION", 11, white, true, false, true);
-            canvas.text(14, 49, timeText(frame_ ? frame_->best : Seconds{}), 30, white, true, false, true);
+            drawLapTime(canvas, L"MEILLEUR TOUR PERSONNEL", sessionPersonalBest_);
             canvas.text(14, 75, edit_ ? L"Glisser · Taille à la molette" : status_, 11, white, false, false, true);
+        } else if (widget.kind == Kind::LastLap) {
+            drawLapTime(canvas, L"DERNIER TOUR", previousValidLap(frame_ ? &*frame_ : nullptr));
         } else if (widget.kind == Kind::Motec) {
             drawMotec(canvas, frame_ ? &*frame_ : nullptr);
         } else if (widget.kind == Kind::Tires) {
             drawTires(canvas, frame_ ? frame_->tires : std::array<Tire, 4>{});
         } else if (widget.kind == Kind::PedalGraph) {
-            drawPedals(canvas);
+            drawTelemetry(canvas);
+        } else if (widget.kind == Kind::PedalInputs) {
+            drawPedalInputs(canvas, frame_ ? frame_->pedals : Pedals{});
         } else if (widget.kind == Kind::Fuel) {
             drawFuel(canvas, fuelDisplay_);
         } else if (widget.kind == Kind::General) {
-            const int laps = frame_ ? frame_->lap : -1;
+            const auto& counters = demo_ ? demoLapCounters_ : lapCounters_;
             drawGeneral(canvas, frame_ ? frame_->vehicle : VehicleStatus{}, frame_ ? frame_->pedals : Pedals{},
-                        laps, laps < 0 ? -1 : std::max(0, laps - stintStart_));
+                        counters.sessionLaps(), counters.stintLaps(), headlightsLit(GetTickCount64()));
         } else if (widget.kind == Kind::RaceInfo) {
             drawRaceInfo(canvas, frame_ ? frame_->raceInfo : RaceInformation{},
-                         frame_ ? frame_->vehicle.traction : -1, frame_ && frame_->pedals.tractionActive);
+                         frame_ ? frame_->vehicle.traction : -1, showRaceTraction(), frame_ && frame_->pedals.tractionActive);
+        } else if (widget.kind == Kind::Relative) {
+            drawRelative(canvas, relativeDisplay_);
+        } else if (widget.kind == Kind::Damage) {
+            drawDamage(canvas, demo_ ? sampleDamage : (frame_ ? frame_->damage : VehicleDamage{}));
         } else if (widget.kind == Kind::Radar) {
             drawRadar(canvas, frame_ ? frame_->radar : RadarTelemetry{});
         } else if (widget.kind == Kind::StartLights) {
             drawStartLights(canvas, displayedStartLights());
         } else {
-            drawDelta(canvas, frame_ ? &*frame_ : nullptr, cards_);
+            const auto referenceTime = compareLastLap_ ? lastLapComparison_.lapTime : (frame_ ? frame_->personalBest : Seconds{});
+            drawDelta(canvas, frame_ ? &*frame_ : nullptr, cards_, liveDeltaVisible(), displayedTiming().firstLapAfterReset(),
+                      deltaForDisplay(), referenceTime);
         }
         if (solid) {
             BitBlt(target, 0, 0, client.right, client.bottom, buffer, 0, 0, SRCCOPY);
@@ -1934,12 +3210,16 @@ class Hud {
                     return (((a & channels) + (b & channels) + (c & channels) + (d & channels) + 0x00020002)
                             >> 2) & channels;
                 };
+                std::vector<std::array<LONG, 2>> columns(size.cx);
+                for (LONG x = 0; x < size.cx; ++x) {
+                    columns[x] = {(4 * x + 1) * original.cx / (4 * size.cx),
+                                  (4 * x + 3) * original.cx / (4 * size.cx)};
+                }
                 for (LONG y = 0; y < size.cy; ++y) {
                     const auto rowA = (4 * y + 1) * original.cy / (4 * size.cy) * original.cx;
                     const auto rowB = (4 * y + 3) * original.cy / (4 * size.cy) * original.cx;
                     for (LONG x = 0; x < size.cx; ++x) {
-                        const auto a = (4 * x + 1) * original.cx / (4 * size.cx);
-                        const auto b = (4 * x + 3) * original.cx / (4 * size.cx);
+                        const auto [a, b] = columns[x];
                         const DWORD p = premultiply(samples[rowA + a]), q = premultiply(samples[rowA + b]);
                         const DWORD r = premultiply(samples[rowB + a]), s = premultiply(samples[rowB + b]);
                         output[y * size.cx + x] = average(p, q, r, s) |
@@ -1964,6 +3244,9 @@ class Hud {
             return 0;
         }
         switch (msg) {
+        case openProfilesMessage:
+            openDesktopProfiles();
+            return 0;
         case trayMessage: {
             const UINT event = LOWORD(lParam);
             if (event == WM_CONTEXTMENU || event == NIN_KEYSELECT || event == WM_RBUTTONUP) {
@@ -1982,13 +3265,20 @@ class Hud {
         case WM_HOTKEY:
             if (wParam == exitKey) PostQuitMessage(0);
             return 0;
+        case WM_CLOSE:
+            if (widget.kind == Kind::Editor) {
+                closeEditor();
+                return 0;
+            }
+            break;
         case WM_NCHITTEST:
+            if (widget.kind == Kind::Editor && desktopEditor_) return HTCLIENT;
             if (!edit_ || widget.kind == Kind::Notice) return HTTRANSPARENT;
             break;
         case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE;
+            return widget.kind == Kind::Editor && desktopEditor_ ? MA_ACTIVATE : MA_NOACTIVATE;
         case WM_POINTERACTIVATE:
-            return PA_NOACTIVATE;
+            return widget.kind == Kind::Editor && desktopEditor_ ? PA_ACTIVATE : PA_NOACTIVATE;
         case WM_SETCURSOR:
             if (widget.kind == Kind::Customize || widget.kind == Kind::Editor) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -2078,12 +3368,17 @@ class Hud {
     }
 
 public:
-    explicit Hud(bool demo) : demo_(demo), edit_(demo) {}
+    explicit Hud(bool demo) : demo_(demo), standaloneDemo_(demo), edit_(demo) {}
 
     int run(HINSTANCE instance) {
         for (auto& widget : widgets_) setDefaultPosition(widget);
         initializeProfiles();
-        readLayout();
+        timingLog_.open(profileDirectory_);
+        const auto& [major, minor, patch] = updater::currentVersion;
+        timingLog_.write("start version=" + std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch));
+        if (activeProfile_ != 0) {
+            if (const auto layout = profileFile::read(profilePath(activeProfile_))) applyLayout(*layout);
+        }
         appIcon_ = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(appIconResource), IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
         taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
@@ -2092,12 +3387,13 @@ public:
         cls.lpfnWndProc = dispatch;
         cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         cls.hIcon = appIcon_;
-        cls.lpszClassName = L"TaaqueHudWidget";
+        cls.lpszClassName = hudWindowClass;
         if (!RegisterClassW(&cls)) return 1;
         std::array<Binding, widgetOptions.size() + 3> bindings{{
             {*this, widgets_[0]}, {*this, widgets_[1]}, {*this, widgets_[2]}, {*this, notice_}, {*this, customize_},
             {*this, editor_}, {*this, widgets_[3]}, {*this, widgets_[4]}, {*this, widgets_[5]}, {*this, widgets_[6]},
-            {*this, widgets_[7]}, {*this, widgets_[8]}, {*this, widgets_[9]},
+            {*this, widgets_[7]}, {*this, widgets_[8]}, {*this, widgets_[9]}, {*this, widgets_[10]}, {*this, widgets_[11]},
+            {*this, widgets_[relativeWidgetIndex]}, {*this, widgets_[damageWidgetIndex]},
         }};
         for (auto& binding : bindings) {
             auto& widget = binding.widget;
@@ -2118,6 +3414,7 @@ public:
         constexpr UINT modifiers = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
         RegisterHotKey(control, exitKey, modifiers, VK_F9);
         tick();
+        if (!standaloneDemo_) openDesktopProfiles();
         if (!SetTimer(control, 1, 33, nullptr)) return 1;
         addTrayIcon();
         MSG event{};
@@ -2127,6 +3424,8 @@ public:
             DispatchMessageW(&event);
         }
         updateWheelHook(false);
+        radarLoop_.stop();
+        wheelButtons_.close();
         auto data = trayData();
         Shell_NotifyIconW(NIM_DELETE, &data);
         KillTimer(control, 1);
@@ -2135,6 +3434,7 @@ public:
         DestroyWindow(customize_.window);
         DestroyWindow(editor_.window);
         for (auto& widget : widgets_) DestroyWindow(widget.window);
+        timingLog_.write("stop");
         return result == -1 ? 1 : 0;
     }
 };
@@ -2155,6 +3455,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const DWORD mutexStatus = GetLastError();
     if (!processGuard) return 1;
     if (mutexStatus == ERROR_ALREADY_EXISTS) {
+        if (const auto window = FindWindowW(hudWindowClass, nullptr)) {
+            DWORD process = 0;
+            GetWindowThreadProcessId(window, &process);
+            if (process) AllowSetForegroundWindow(process);
+            PostMessageW(window, openProfilesMessage, 0, 0);
+        }
         CloseHandle(processGuard);
         return 0;
     }

@@ -15,7 +15,7 @@ inline constexpr wchar_t executable[] = L"TaaqueHUD.exe";
 inline constexpr wchar_t staging[] = L"TaaqueHUD.update.exe";
 inline constexpr wchar_t pending[] = L"TaaqueHUD.pending";
 inline constexpr wchar_t backup[] = L"TaaqueHUD.previous";
-inline constexpr std::array<int, 3> currentVersion{1, 2, 0};
+inline constexpr std::array<int, 3> currentVersion{1, 3, 0};
 inline constexpr wchar_t releasePath[] = L"/repos/MatBlanchard/TaaqueHUD/releases/latest";
 
 struct InternetHandle {
@@ -101,7 +101,7 @@ inline bool checkAndStage() {
     if (_wcsicmp(current.filename().c_str(), executable) != 0) return false;
     const auto staged = current.parent_path() / staging;
     DeleteFileW(staged.c_str());
-    InternetHandle session{WinHttpOpen(L"TaaqueHUD/1.2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    InternetHandle session{WinHttpOpen(L"TaaqueHUD", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
     if (!session.value || !WinHttpSetTimeouts(session.value, 1500, 1500, 1500, 2500)) return false;
     const auto release = download(session.value, L"api.github.com", releasePath, 128 * 1024);

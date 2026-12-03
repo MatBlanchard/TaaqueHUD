@@ -1,0 +1,115 @@
+#pragma once
+
+#include <string>
+
+// Class names from KW Studios' public-domain RaceRoom spectator catalog.
+// https://github.com/kwstudios-sweden/r3e-spectator-overlay/blob/master/r3e-data.json
+inline std::wstring relativeClassLabel(int classId) {
+    switch (classId) {
+    case 253: return L"FRJ Cup";
+    case 255: return L"Aquila CR1 Cup";
+    case 1685: return L"Hillclimb Icons";
+    case 1687: return L"GTR 1";
+    case 1703: return L"GTR 3";
+    case 1704: return L"GTR 2";
+    case 1706: return L"German Nationals";
+    case 1708: return L"Group 5";
+    case 1710: return L"Super Touring";
+    case 1711: return L"Drift";
+    case 1712: return L"Touring Classics";
+    case 1713: return L"GTO Classics";
+    case 1714: return L"P1";
+    case 1717: return L"Silhouette Series";
+    case 1921: return L"DTM 2013";
+    case 1922: return L"WTCC 2013";
+    case 1923: return L"P2";
+    case 2378: return L"Procar";
+    case 2922: return L"ADAC GT Masters 2013";
+    case 3086: return L"DTM 2014";
+    case 3375: return L"ADAC GT Masters 2014";
+    case 3499: return L"DTM 1992";
+    case 3905: return L"WTCC 2014";
+    case 4121: return L"Group C";
+    case 4260: return L"DTM 2015";
+    case 4516: return L"ADAC GT Masters 2015";
+    case 4517: return L"WTCC 2015";
+    case 4597: return L"FR2 Cup";
+    case 4680: return L"Audi Sport TT Cup 2015";
+    case 4867: return L"Tatuus F4 Cup";
+    case 5234: return L"Audi TT RS cup";
+    case 5262: return L"DTM 2016";
+    case 5383: return L"FR US Cup";
+    case 5385: return L"KTM X-Bow RR Cup";
+    case 5634: return L"Mercedes-AMG Motorsport";
+    case 5652: return L"FR3 Cup";
+    case 5726: return L"Audi Sport TT Cup 2016";
+    case 5824: return L"FR X-17 Cup";
+    case 5825: return L"GTR 4";
+    case 6036: return L"WTCC 2016";
+    case 6172: return L"RaceRoom Esports";
+    case 6309: return L"WTCC 2017";
+    case 6344: return L"BMW M235i Racing Cup";
+    case 6345: return L"Porsche 991.2 GT3 Cup";
+    case 6648: return L"Cayman GT4 Trophy by Manthey-Racing";
+    case 6783: return L"Esports WTCR Prologue";
+    case 6794: return L"Mercedes-AMG Motorsport 30 Years of DTM";
+    case 7009: return L"WTCR 2018";
+    case 7041: return L"Super Racer";
+    case 7075: return L"DTM 1995";
+    case 7110: return L"Zonda R Cup";
+    case 7167: return L"DTM 2003";
+    case 7168: return L"C-Klasse DTM 2005";
+    case 7214: return L"FR X-90 Cup";
+    case 7278: return L"ADAC GT Masters 2018";
+    case 7287: return L"Porsche 964 Cup";
+    case 7304: return L"Group 4";
+    case 7765: return L"Volkswagen ID. R";
+    case 7767: return L"ADAC GT Masters 2020";
+    case 7844: return L"WTCR 2019";
+    case 7982: return L"Porsche Carrera Cup Deutschland 2019";
+    case 8165: return L"Porsche Carrera Cup Scandinavia";
+    case 8248: return L"GT2";
+    case 8483: return L"Group 2";
+    case 8600: return L"GTE";
+    case 8656: return L"eSports WTCR";
+    case 8660: return L"Touring Cars Cup";
+    case 8680: return L"Shopping Cart";
+    case 8681: return L"Porsche Esports Malaysia";
+    case 8682: return L"CUPRA Leon e-Racer";
+    case 9101: return L"DTM 2020 Esport";
+    case 9205: return L"DTM 2020";
+    case 9233: return L"WTCR 2020";
+    case 9989: return L"Truck Racing";
+    case 10049: return L"ADAC Esports GT Masters 2021";
+    case 10050: return L"FR X-22 Cup";
+    case 10266: return L"Ford Mustang Mach E";
+    case 10344: return L"WTCR 2021";
+    case 10396: return L"DTM 2021";
+    case 10743: return L"Safety Cars";
+    case 10786: return L"ADAC Esports GT Masters";
+    case 10899: return L"Crosslé 90F";
+    case 10909: return L"BMW M2 Cup";
+    case 10917: return L"DTM Esports 2022";
+    case 10977: return L"Mazda MX-5 Cup";
+    case 11055: return L"Praga R1";
+    case 11317: return L"WTCR 2022";
+    case 11485: return L"FRX-22 Esports";
+    case 11564: return L"Porsche 944 Turbo Cup";
+    case 11566: return L"ADAC GT Masters 2021";
+    case 11844: return L"Crosslé 9S";
+    case 11990: return L"KTM GTX";
+    case 12003: return L"Mazda Dpi";
+    case 12015: return L"Porsche Carrera Cup Deutschland 2023";
+    case 12196: return L"DTM 2023";
+    case 12302: return L"Porsche 992 GT3 Cup";
+    case 12770: return L"DTM 2024";
+    case 12969: return L"Porsche Carrera Cup North America 2024";
+    case 13129: return L"Hypercars";
+    case 13136: return L"DTM 2025";
+    case 13264: return L"DTM 2002";
+    case 13358: return L"NXT Gen Cup";
+    case 13397: return L"Alpine A110 Cup";
+    case 13571: return L"DTM 2026";
+    default: return classId > 0 ? L"#" + std::to_wstring(classId) : L"—";
+    }
+}

@@ -1,8 +1,6 @@
 # Taaque HUD pour RaceRoom
 
-## Télécharger
-
-[Télécharger TaaqueHUD.exe pour Windows x64](https://github.com/MatBlanchard/TaaqueHUD/releases/latest)
+[Télécharger TaaqueHUD.exe pour Windows x64](https://github.com/MatBlanchard/TaaqueHUD/releases/latest/download/TaaqueHUD.exe)
 
 HUD Windows x64 écrit en C++17 avec Win32. Il lit la mémoire partagée `$R3E` de RaceRoom (API 3.6).
 
@@ -15,9 +13,11 @@ Pour publier une mise à jour, incrémentez `currentVersion` dans `updater.hpp`,
 Double-cliquez sur `TaaqueHUD.exe`. L’exécutable fonctionne sans Python. Lancez RaceRoom en mode fenêtré sans bordure pour afficher les widgets par-dessus le jeu.
 
 Les widgets apparaissent en piste quand RaceRoom est visible et devant les autres fenêtres sur son écran. Ils restent affichés si une autre application est active et que le jeu reste dégagé. Ils se masquent si le Bureau Windows est actif, si le jeu est recouvert ou minimisé, dans les menus, au garage, en pause ou pendant un replay.
+
+Le menu de l’icône Taaque HUD propose **Ouvrir le dossier des journaux**. Le fichier `timing.log` enregistre les resets, les changements de visibilité, le chrono et le delta brut de RaceRoom ainsi que le delta affiché. Si une fenêtre recouvre le jeu, le journal indique aussi son exécutable, sa classe et les dimensions du recouvrement. Il reste sur le PC. Au-delà de 1 Mio, le journal précédent est conservé dans `timing.previous.log`.
 Une seule instance du HUD peut tourner dans la session Windows.
 
-Dans le menu de l’icône près de l’horloge, **Profils → Nouveau profil** copie les réglages actuels dans un profil indépendant et l’active. Le même menu permet de revenir au profil par défaut ou de choisir un profil numéroté. Le HUD restaure le dernier profil utilisé au lancement.
+Au lancement, le HUD ouvre la liste des profils, même si elle est vide. Cliquez sur un profil pour l’activer et accéder à ses réglages, puis sur **Retour aux profils** pour revenir à la liste. **Nouveau profil** ouvre un profil nommé avec les réglages par défaut. **Copier le profil actif** reprend les réglages actuels. Chaque profil peut être renommé, exporté ou importé en JSON. Le HUD restaure le dernier profil utilisé. Relancer l’exécutable rouvre la liste dans l’instance active.
 
 Pour essayer les widgets avec des chronos simulés, depuis le dossier du projet :
 
@@ -36,12 +36,13 @@ Avec les outils C++ x64 de Visual Studio (MSVC) et le SDK Windows, exécutez :
 ## Disposition
 
 - **Ctrl + Maj + Alt + L** déverrouille ou verrouille les widgets. Un message temporaire au centre de l’écran confirme le changement en piste et en démonstration.
-- **Personnaliser le HUD**, à gauche de l’écran quand les widgets sont déverrouillés, ouvre une fenêtre centrée. Choisissez le widget à régler dans la colonne de gauche.
+- **Personnaliser le HUD**, à gauche de l’écran quand les widgets sont déverrouillés, ouvre la liste des profils. Cliquez sur un profil, puis choisissez le widget à régler dans la colonne de gauche.
 - **Réglages par défaut** rétablit la position, les dimensions et les options du widget sélectionné après confirmation.
 - Dans **Barre delta**, réglez la largeur et la hauteur séparément, choisissez les éléments affichés et personnalisez les couleurs de l’avance, du retard, des secteurs améliorés, des records, du texte et du repère de la barre. Sélectionnez une couleur puis ajustez ses trois curseurs RVB. Le panneau affiche un aperçu des réglages.
 - Dans **Barre delta → Polices**, choisissez séparément la police et la taille de la valeur du delta, des secteurs, du temps estimé et du dernier tour. Le widget s’ajuste à la hauteur du contenu.
-- Activez **Secteurs chronométrés seulement** pour masquer chaque secteur tant que son chrono est indisponible. S1, S2 et S3 gardent chacun leur colonne.
-- **Garder le delta si le tour est invalide** conserve le delta en direct si RaceRoom le fournit. Si le jeu cesse de l’envoyer, le HUD garde la dernière valeur disponible du même tour.
+- Dans **Barre delta**, cliquez sur **Associer une touche**, puis appuyez sur une touche du clavier ou un bouton du volant. Ce raccourci bascule en piste entre le meilleur tour personnel et le dernier tour valide. Il est sauvegardé par profil. Le mode dernier tour demande un tour valide complet enregistré par le HUD.
+- Le secteur en cours affiche son chrono en direct et les secteurs suivants restent masqués. Activez **Secteurs chronométrés seulement** pour masquer aussi le secteur en cours si son chrono est indisponible. S1, S2 et S3 gardent chacun leur colonne.
+- **Garder le delta si le tour est invalide** est activé par défaut. Le HUD affiche le delta de RaceRoom en direct. Si ce delta manque, il peut l’estimer à partir du chrono, de la position sur le circuit et du meilleur tour personnel.
 - **Clic gauche maintenu + glisser** déplace le widget depuis toute sa surface, y compris les bords et les zones transparentes.
 - **Molette seule**, au-dessus d’un widget déverrouillé, le redimensionne sur les deux axes. Dans le panneau de personnalisation, utilisez la molette au-dessus de **Largeur** ou **Hauteur** pour ne modifier que cette dimension.
 - **Clic droit sur l’icône Taaque HUD** près de l’horloge, puis **Quitter Taaque HUD**, ferme l’application. Le raccourci **Ctrl + Maj + F9** ferme aussi le HUD.
@@ -50,21 +51,29 @@ La disposition est sauvegardée dans `%LOCALAPPDATA%\Taaque HUD\layout.json`. Un
 
 ## Passage des rapports
 
-Le MoTeC affiche le régime moteur et la vitesse en km/h sous le rapport. Il apprend en piste la puissance à plein gaz et les démultiplications estimées pour la voiture en cours. À vitesse égale, il cherche le régime auquel le rapport suivant fournit plus de puissance. Tant que les deux rapports et le croisement ne sont pas suffisamment couverts, il utilise le repère de régime du jeu, ou 92 % du régime maximal si ce repère manque. L’apprentissage est réinitialisé après un retour hors piste ou un changement de voiture ou de session.
+Le MoTeC affiche le régime moteur et la vitesse en km/h sous le rapport. Il calcule la puissance moteur à partir du couple et du régime à plein gaz. Il apprend les démultiplications pour comparer les rapports à vitesse égale et trouver le régime où le rapport suivant fournit davantage de puissance moteur.
+
+Jusqu’à ce que les deux rapports aient été suffisamment observés autour du croisement, le MoTeC utilise le repère du jeu, ou 92 % du régime maximal si ce repère manque. L’apprentissage est réinitialisé après un retour hors piste ou un changement de voiture, de session ou de cartographie moteur.
 
 Dans **Personnaliser le HUD → MoTeC → Seuils**, réglez la plage autour de la cible (±200 tr/min par défaut). Le régime passe en jaune dans la plage, puis en rouge au-dessus. Le curseur **Alerte avant le rupteur** règle de 0 à 1 500 tr/min l’avance du rouge sur le régime maximal transmis par RaceRoom, par pas de 25 tr/min et avec 200 tr/min par défaut. Cette alerte reste prioritaire, même au dernier rapport ou sans cible de passage.
 
+Le curseur **Rouge clignotant** règle séparément l’avance du clignotement avant le rupteur, de 0 à 1 500 tr/min par pas de 25 tr/min. Par défaut, le MoTeC clignote à 100 tr/min du rupteur. Ce réglage est mémorisé par profil et le clignotement est visible dans l’aperçu.
+
 ## Informations de course
 
-Le widget **Info de course** affiche les alertes de tour actuel et de prochain tour invalidé, le niveau et le pourcentage de contrôle de traction, ainsi que les points d’incident et la limite du serveur lorsque RaceRoom les fournit. Déplacez-le ou masquez-le dans **Personnaliser le HUD → Info de course**. Le **Mode test** permet de voir le compteur et les alertes simulées.
+Le widget **Info de course** affiche les alertes de tour actuel et de prochain tour invalidé, ainsi que les points d’incident et la limite du serveur lorsque RaceRoom les fournit. Le contrôle de traction s’affiche pendant cinq secondes après un changement de niveau, ou de pourcentage si RaceRoom ne fournit aucun niveau. Déplacez ou masquez le widget dans **Personnaliser le HUD → Info de course**. Le **Mode test** permet de voir les changements et alertes simulés.
 
 ## Chronos
 
 Tous les chronos utilisent le format `min:sec.mmm`. Le delta indique aussi le signe de l’écart.
 
-- **Meilleur tour** affiche le meilleur chrono global de la session.
 - **Delta** utilise le meilleur tour personnel comme référence. Un retard remplit la barre vers la gauche en rouge et une avance la remplit vers la droite en vert. La barre atteint le bord à deux secondes. Les trois secteurs sont affichés juste sous la barre. Le vert indique une amélioration sur le secteur correspondant du meilleur tour global et le violet un nouveau record de secteur dans la session.
-- **Temps est.** ajoute le delta courant au meilleur tour personnel. **Dernier tour** affiche le chrono du tour précédent transmis par RaceRoom. Ces deux lignes se déplacent avec le delta et les secteurs.
+- Au passage de la ligne, les secteurs du tour terminé restent affichés cinq secondes. Le HUD affiche ensuite les temps des secteurs terminés du nouveau tour et le chrono en direct de son secteur en cours.
+- Si RaceRoom arrête le chrono officiel après une sortie de piste, le HUD poursuit le chronométrage avec l’horloge de simulation. Le secteur touché s’affiche en rouge à sa fin.
+- Après **Recommencer**, le widget Delta se masque pendant l’élan. Le delta revient avec le nouveau chrono et les secteurs réapparaissent à mesure qu’ils sont chronométrés.
+- **Temps est.** ajoute le delta courant au temps du tour de référence sélectionné. **Dernier tour** s’affiche quand RaceRoom fournit le chrono du tour précédent et le confirme valide. Ces deux lignes se déplacent avec le delta et les secteurs.
+- **Meilleur tour** affiche le meilleur chrono personnel de la session.
+- Le widget **Dernier tour** affiche ce même chrono au format `min:ss.mmm` et se place indépendamment de la barre delta. Sa visibilité se règle dans le profil.
 
 ## MoTeC
 
@@ -74,13 +83,15 @@ Dans **MoTeC → Fond**, ajustez la couleur RVB et l’opacité de 0 à 100 % in
 
 ## Pneus
 
-Chaque pneu affiche sa pression en kPa et son usure. Les températures extérieure, milieu et intérieure sont placées au-dessus des pneus avant et sous les pneus arrière. Les freins sont affichés à gauche et à droite. Les températures sont en °C, avec du bleu à froid, du vert dans la plage et du rouge à chaud selon les seuils de RaceRoom. Le liseré rouge autour d’un pneu perd en intensité quand son niveau de poussière diminue. Dans **Personnaliser le HUD → Pneus**, réglez la visibilité et les dimensions du widget.
+Chaque pneu affiche sa pression en kPa et son pourcentage restant, de 100 % à 0 %. Les températures extérieure, milieu et intérieure sont placées au-dessus des pneus avant et sous les pneus arrière. Les freins sont affichés à gauche et à droite. La couleur passe progressivement du bleu au vert sur les 15 °C précédant la plage de RaceRoom, puis du vert au rouge dans les 15 °C qui la dépassent. Le liseré rouge autour d’un pneu perd en intensité quand son niveau de poussière diminue. Dans **Pneus**, l’onglet **Couleurs** règle les trois couleurs et l’onglet **Polices** règle les tailles de la pression, du pourcentage et des températures des pneus et des freins.
 
 Dans le même panneau, sélectionnez **Froid**, **En plage** ou **Chaud** pour régler la couleur de cette plage des pneus avec les curseurs RVB.
 
 ## Pédales
 
-La durée affichée est réglable de 2 à 30 secondes (6 par défaut). L’accélérateur, le frein, le contrôle de traction et l’ABS ont chacun une couleur personnalisable dans **Personnaliser le HUD → Pédales**. Les interventions gardent leur couleur dans l’historique et les réglages sont sauvegardés.
+Le widget **Pédales** affiche en direct l’enfoncement de l’accélérateur, du frein et de l’embrayage. Dans les réglages du widget, **Barres verticales** affiche les trois pédales côte à côte, avec un remplissage du bas vers le haut. **Couleurs des barres** permet de choisir la couleur de chaque pédale. L’orientation et les couleurs sont sauvegardées dans le profil.
+
+Dans **Télémétrie**, la durée du graphique est réglable de 2 à 30 secondes (6 par défaut). L’accélérateur, le frein, le contrôle de traction et l’ABS ont chacun une couleur personnalisable. Les interventions gardent leur couleur dans l’historique et les réglages sont sauvegardés.
 
 ## Carburant
 
@@ -90,16 +101,24 @@ Le tableau s’efface quand la consommation de carburant est désactivée dans l
 
 ## Informations générales
 
-Le widget affiche la cartographie moteur (EM), le pourcentage de freinage à l’avant (BB), les réglages d’ABS et de contrôle de traction, la température moteur et l’état des phares, du DRS et du Push-to-Pass. Les alertes d’ABS et de traction se colorent pendant une intervention. Le widget est réglable dans **Personnaliser le HUD → Informations**.
+Le widget affiche la cartographie moteur (EM), le pourcentage de freinage à l’avant (BB), les réglages d’ABS et de contrôle de traction, la température moteur et l’état du DRS et du Push-to-Pass. L’icône des phares s’allume en bleu quand les feux sont allumés et clignote pendant un appel de phare. Les alertes d’ABS et de traction se colorent pendant une intervention. Le widget est réglable dans **Personnaliser le HUD → Informations**.
 
-**Session** compte les tours terminés. **Relais** compte les tours depuis le dernier arrêt aux stands observé, ou depuis l’ouverture du HUD si le relais était déjà en cours et que son début est inconnu.
+**Session** cumule les tours confirmés valides par RaceRoom pendant le suivi de la session, y compris avant **Recommencer**. **Relais** repart à zéro après **Recommencer** ou un arrêt aux stands, et compte tous les tours terminés du relais en cours.
 
 ## Radar et feux de départ
 
-Le radar indique les voitures proches. Une voiture devient rouge et déclenche un bip dans la zone d’alerte, jusqu’à 4,5 m sur le côté et 9 m devant ou derrière. Le bip est désactivable dans **Personnaliser le HUD → Radar**.
+Le radar indique les voitures proches. Une voiture devient rouge dans la zone d’alerte visuelle, jusqu’à 4,5 m sur le côté et 9 m devant ou derrière. Le son sélectionné se répète tant qu’une voiture est à portée. Son niveau évolue linéairement en dBFS selon la proximité du véhicule le plus proche, du **Niveau minimum** au bord de la portée au **Niveau maximum** au centre. Les deux réglages vont de −60 à −6 dBFS, avec −40 et −21 dBFS par défaut.
+
+Dans **Radar**, le menu déroulant **Son du radar** contient quinze choix, dont cinq sons longs de 235 à 520 ms. **Écouter au niveau max.** permet d’essayer le son et le volume choisis. Le son et les niveaux sont sauvegardés par profil. **Bip de proximité** permet de couper l’alerte en piste.
 
 Dans le même panneau, **Radar rond** affiche une zone circulaire de 30 m de rayon. **Masquer sans adversaire à portée** cache le radar quand sa zone est vide, même en mode édition. L’aperçu du radar reste visible dans le panneau de personnalisation.
 
-Les **Feux de départ** apparaissent uniquement au début d’une course, pendant le compte à rebours et les deux secondes qui suivent le vert. Pour essayer le radar, le bip et les feux hors piste, activez **Mode test** dans le menu de l’icône Taaque HUD près de l’horloge. Les données du mode test sont simulées.
+Les **Feux de départ** apparaissent pendant le compte à rebours et les deux secondes qui suivent le vert. En piste, cliquez sur **Lancer le test** au bas de la liste des profils pour afficher tous les widgets avec des données simulées. Rouvrez **Personnaliser le HUD** et cliquez sur **Arrêter le test** pour retrouver l’affichage du profil et la télémétrie de la session.
+
+## Relatif et dégâts
+
+**Relatif** affiche les pilotes les plus proches devant et derrière selon leur position sur la piste. Chaque côté se règle de 0 à 10 dans le profil, avec trois pilotes par défaut. En course, le nom d’un pilote qui vous prend un tour s’affiche en rouge, et celui d’un pilote à qui vous prenez un tour en bleu. Le fond de l’icône de catégorie est rouge pour une catégorie supérieure et bleu pour une catégorie inférieure à la vôtre. Le signe indique la position relative et `~` signale un écart estimé. Le HUD charge les icônes de catégorie depuis RaceRoom et affiche le nom de la catégorie si le logo est indisponible.
+
+**Dégâts** indique les pourcentages du moteur, de la transmission, de l’aérodynamique et de la suspension. Un élément intact affiche 0 %. Un tiret indique une valeur indisponible. Le widget se masque quand RaceRoom ne fournit aucune valeur de dégâts.
 
 [API de mémoire partagée RaceRoom](https://github.com/kwstudios-sweden/r3e-api/blob/e57a72fcafd74fcb1b0e7b5ca38a1a0aa59d74cb/sample-c/src/r3e.h)
