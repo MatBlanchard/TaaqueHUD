@@ -37,6 +37,7 @@ Avec les outils C++ x64 de Visual Studio (MSVC) et le SDK Windows, exécutez :
 
 - **Ctrl + Maj + Alt + L** déverrouille ou verrouille les widgets. Un message temporaire au centre de l’écran confirme le changement en piste et en démonstration.
 - **Personnaliser le HUD**, à gauche de l’écran quand les widgets sont déverrouillés, ouvre la liste des profils. Cliquez sur un profil, puis choisissez le widget à régler dans la colonne de gauche.
+- Pour déplacer la fenêtre de réglages, maintenez le clic gauche sur sa barre de titre et faites-la glisser. La position reste mémorisée jusqu’à la fermeture du HUD.
 - **Réglages par défaut** rétablit la position, les dimensions et les options du widget sélectionné après confirmation.
 - Dans **Barre delta**, réglez la largeur et la hauteur séparément, choisissez les éléments affichés et personnalisez les couleurs de l’avance, du retard, des secteurs améliorés, des records, du texte et du repère de la barre. Sélectionnez une couleur puis ajustez ses trois curseurs RVB. Le panneau affiche un aperçu des réglages.
 - Dans **Barre delta → Polices**, choisissez séparément la police et la taille de la valeur du delta, des secteurs, du temps estimé et du dernier tour. Le widget s’ajuste à la hauteur du contenu.

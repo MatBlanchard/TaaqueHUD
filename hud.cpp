@@ -47,6 +47,7 @@ constexpr wchar_t hudWindowClass[] = L"TaaqueHudWidget";
 constexpr UINT trayExit = 1;
 constexpr UINT trayLogs = 3;
 constexpr int profileLimit = 24;
+constexpr int editorTitleHeight = 61, editorCloseLeft = 704;
 constexpr RECT profilePageButton{323, 9, 492, 49};
 constexpr RECT newProfileButton{252, 65, 393, 99};
 constexpr RECT copyProfileButton{404, 65, 589, 99};
@@ -519,6 +520,7 @@ class Hud {
     Widget notice_{Kind::Notice, "", 0, 0, 520, 54};
     Widget customize_{Kind::Customize, "", 0, 0, 220, 40};
     Widget editor_{Kind::Editor, "", 0, 0, 760, 545};
+    std::optional<POINT> editorPosition_;
     bool customizeOpen_ = false;
     bool desktopEditor_ = false;
     bool profilePageOpen_ = true, profileDialogOpen_ = false;
@@ -1643,6 +1645,14 @@ class Hud {
         }
         editChordDown_ = editChord;
         updateVisibility();
+        if (editor_.dragging) {
+            if (keyDown(VK_LBUTTON)) {
+                POINT cursor{};
+                if (GetCursorPos(&cursor)) moveEditor(cursor);
+            } else {
+                stopEditorDrag();
+            }
+        }
         logTiming(now, rawDelta, sessionPersonalBest_, exposure, lapReset, lapCounters);
         if (noticeUntil_ && (!visible_ || GetTickCount64() >= noticeUntil_)) {
             noticeUntil_ = 0;
@@ -1791,12 +1801,41 @@ class Hud {
         }
     }
 
+    void stopEditorDrag() {
+        editor_.dragging = false;
+        if (GetCapture() == editor_.window) ReleaseCapture();
+    }
+
     void closeEditor() {
         leaveProfileSettings();
+        if (editor_.dragging) stopEditorDrag();
         customizeOpen_ = false;
         desktopEditor_ = false;
         ShowWindow(editor_.window, SW_HIDE);
         InvalidateRect(customize_.window, nullptr, FALSE);
+    }
+
+    static POINT clampEditorPosition(POINT position, const RECT& area, LONG width, LONG height) {
+        return {std::clamp(position.x, area.left, std::max(area.left, area.right - width)),
+                std::clamp(position.y, area.top, std::max(area.top, area.bottom - height))};
+    }
+
+    void moveEditor(POINT cursor) {
+        const auto monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        RECT bounds{};
+        if (!GetMonitorInfoW(monitor, &info) || !GetWindowRect(editor_.window, &bounds)) return;
+        const RECT& area = desktopEditor_ ? info.rcWork : info.rcMonitor;
+        const POINT position = clampEditorPosition({cursor.x - editor_.grab.x, cursor.y - editor_.grab.y},
+                                                   area, bounds.right - bounds.left, bounds.bottom - bounds.top);
+        if (position.x == bounds.left && position.y == bounds.top) return;
+        const bool changedMonitor = monitor != MonitorFromWindow(editor_.window, MONITOR_DEFAULTTONEAREST);
+        if (SetWindowPos(editor_.window, nullptr, position.x, position.y, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)) {
+            editorPosition_ = position;
+            if (changedMonitor) showEditor();
+        }
     }
 
     void showEditor() {
@@ -1804,24 +1843,33 @@ class Hud {
         const bool opening = !customizeOpen_;
         if (opening) showActiveProfilePage();
         const auto anchor = desktopEditor_ ? (opening ? GetForegroundWindow() : editor_.window) : customize_.window;
-        const auto monitor = MonitorFromWindow(anchor, MONITOR_DEFAULTTOPRIMARY);
+        const auto monitor = editorPosition_ ? MonitorFromPoint(*editorPosition_, MONITOR_DEFAULTTONEAREST)
+                                             : MonitorFromWindow(anchor, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO info{};
         info.cbSize = sizeof(info);
         if (!GetMonitorInfoW(monitor, &info)) return;
         const RECT area = desktopEditor_ ? info.rcWork : info.rcMonitor;
-        const UINT dpi = desktopEditor_ && anchor ? GetDpiForWindow(anchor) : 0;
+        const UINT dpi = desktopEditor_ ? GetDpiForWindow(editorPosition_ ? editor_.window : anchor) : 0;
         const double scale = desktopEditor_ ? (dpi ? dpi / 96.0 : 1.0) : customize_.scale;
+        const double previousScale = editor_.scale;
         editor_.scale = std::min({scale, double(area.right - area.left) / editor_.width,
                                  double(area.bottom - area.top) / editor_.height});
+        if (editor_.dragging && editor_.scale != previousScale) {
+            const double ratio = editor_.scale / previousScale;
+            editor_.grab = {std::lround(editor_.grab.x * ratio), std::lround(editor_.grab.y * ratio)};
+        }
         const int width = static_cast<int>(std::lround(editor_.width * editor_.scale));
         const int height = static_cast<int>(std::lround(editor_.height * editor_.scale));
+        const POINT center{area.left + (area.right - area.left - width) / 2,
+                           area.top + (area.bottom - area.top - height) / 2};
+        const auto position = clampEditorPosition(editorPosition_.value_or(center), area, width, height);
+        if (editorPosition_) editorPosition_ = position;
         constexpr LONG_PTR styleMask = WS_EX_APPWINDOW | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         const auto oldStyle = GetWindowLongPtrW(editor_.window, GWL_EXSTYLE);
         const auto style = (oldStyle & ~styleMask) | (desktopEditor_ ? WS_EX_APPWINDOW : WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
         if (style != oldStyle) SetWindowLongPtrW(editor_.window, GWL_EXSTYLE, style);
         SetWindowPos(editor_.window, desktopEditor_ ? HWND_NOTOPMOST : HWND_TOPMOST,
-            area.left + (area.right - area.left - width) / 2,
-            area.top + (area.bottom - area.top - height) / 2, width, height,
+            position.x, position.y, width, height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW | (style != oldStyle ? SWP_FRAMECHANGED : 0));
         customizeOpen_ = true;
         if (desktopEditor_ && opening) {
@@ -1896,8 +1944,17 @@ class Hud {
         refreshEditor();
     }
 
+    POINT editorPoint(POINT clientPoint) const {
+        return {static_cast<LONG>(clientPoint.x / editor_.scale), static_cast<LONG>(clientPoint.y / editor_.scale)};
+    }
+
+    bool editorTitleAt(POINT point) const {
+        return point.y >= 0 && point.y < editorTitleHeight && point.x >= 0 && point.x < editorCloseLeft &&
+               (profilePageOpen_ || !PtInRect(&profilePageButton, point));
+    }
+
     void editorPress(int x, int y) {
-        if (x >= 704 && y < 61) {
+        if (x >= editorCloseLeft && y < editorTitleHeight) {
             closeEditor();
             return;
         }
@@ -2285,7 +2342,7 @@ class Hud {
                     false, false, L"Segoe UI", 584, true);
         if (!profilePageOpen_) drawProfileButton(canvas, profilePageButton, L"← Retour aux profils");
         canvas.text(640, 28, versionLabel, 13, muted, false, true);
-        canvas.rect(704, 9, 748, 49, panel);
+        canvas.rect(editorCloseLeft, 9, 748, 49, panel);
         canvas.text(726, 28, L"×", 24, white, false, true);
         if (profilePageOpen_) {
             drawProfileSettings(canvas);
@@ -3280,7 +3337,14 @@ class Hud {
         case WM_POINTERACTIVATE:
             return widget.kind == Kind::Editor && desktopEditor_ ? PA_ACTIVATE : PA_NOACTIVATE;
         case WM_SETCURSOR:
-            if (widget.kind == Kind::Customize || widget.kind == Kind::Editor) {
+            if (widget.kind == Kind::Editor) {
+                POINT cursor{};
+                const bool onTitle = GetCursorPos(&cursor) && ScreenToClient(widget.window, &cursor) &&
+                                     editorTitleAt(editorPoint(cursor));
+                SetCursor(LoadCursorW(nullptr, widget.dragging || onTitle ? IDC_SIZEALL : IDC_HAND));
+                return TRUE;
+            }
+            if (widget.kind == Kind::Customize) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
@@ -3292,8 +3356,15 @@ class Hud {
         case WM_LBUTTONDOWN:
             if (widget.kind == Kind::Customize) return 0;
             if (widget.kind == Kind::Editor) {
-                editorPress(static_cast<int>(GET_X_LPARAM(lParam) / widget.scale),
-                            static_cast<int>(GET_Y_LPARAM(lParam) / widget.scale));
+                const POINT client{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                const auto point = editorPoint(client);
+                if (editorTitleAt(point)) {
+                    widget.grab = client;
+                    widget.dragging = true;
+                    SetCapture(widget.window);
+                } else {
+                    editorPress(point.x, point.y);
+                }
                 return 0;
             }
             if (edit_) {
@@ -3303,8 +3374,16 @@ class Hud {
             }
             return 0;
         case WM_MOUSEMOVE:
-            if (widget.kind == Kind::Editor && editorSlider_ >= 0 && (wParam & MK_LBUTTON)) {
-                editSlider(static_cast<int>(GET_X_LPARAM(lParam) / widget.scale));
+            if (widget.kind == Kind::Editor) {
+                if (wParam & MK_LBUTTON) {
+                    POINT cursor{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    if (widget.dragging && ClientToScreen(widget.window, &cursor)) {
+                        moveEditor(cursor);
+                    } else if (editorSlider_ >= 0) {
+                        editSlider(editorPoint(cursor).x);
+                    }
+                }
+                return 0;
             }
             if (widget.dragging) moveWidget(widget);
             return 0;
@@ -3315,7 +3394,9 @@ class Hud {
                 return 0;
             }
             if (widget.kind == Kind::Editor) {
-                if (editorSlider_ >= 0) {
+                if (widget.dragging) {
+                    stopEditorDrag();
+                } else if (editorSlider_ >= 0) {
                     editSlider(static_cast<int>(GET_X_LPARAM(lParam) / widget.scale));
                     editorSlider_ = -1;
                     if (GetCapture() == widget.window) ReleaseCapture();
@@ -3333,9 +3414,13 @@ class Hud {
             resizeFromWheel(widget, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}, GET_WHEEL_DELTA_WPARAM(wParam));
             return 0;
         case WM_CAPTURECHANGED:
-            if (widget.kind == Kind::Editor && editorSlider_ >= 0) {
-                editorSlider_ = -1;
-                saveLayout();
+            if (widget.kind == Kind::Editor) {
+                widget.dragging = false;
+                if (editorSlider_ >= 0) {
+                    editorSlider_ = -1;
+                    saveLayout();
+                }
+                return 0;
             }
             if (widget.dragging) saveLayout();
             widget.dragging = false;
