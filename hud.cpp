@@ -47,6 +47,7 @@ constexpr UINT openProfilesMessage = WM_APP + 2;
 constexpr wchar_t hudWindowClass[] = L"TaaqueHudWidget";
 constexpr UINT trayExit = 1;
 constexpr UINT trayLogs = 3;
+constexpr ULONGLONG slowHudOperationMs = 250;
 constexpr int profileLimit = 24;
 constexpr int editorTitleHeight = 61, editorCloseLeft = 704;
 constexpr RECT profilePageButton{323, 9, 492, 49};
@@ -587,6 +588,7 @@ class Hud {
     TimingLog timingLog_;
     std::optional<std::array<int, 23>> lastTimingLogState_;
     ULONGLONG nextTimingLogSample_ = 0;
+    ULONGLONG lastTickStarted_ = 0, lastLoggedWheelPoll_ = 0;
     bool sourceTimingReset_ = false;
     std::optional<Frame> frame_;
     Seconds sessionPersonalBest_;
@@ -851,6 +853,7 @@ class Hud {
         deltaSwitchKey_ = readInteger("deltaSwitchKey", 0, 0, 255);
         if (!supportedDeltaKey(deltaSwitchKey_)) deltaSwitchKey_ = 0;
         deltaSwitchDown_ = deltaSwitchKey_ && keyDown(deltaSwitchKey_);
+        wheelButtons_.close();
         deltaWheelButton_.reset();
         const auto deviceId = layout.text("deltaWheelId");
         const int wheelButton = readInteger("deltaWheelButton", -1, 0, 127);
@@ -1648,10 +1651,13 @@ class Hud {
 
     void tick() {
         const auto now = GetTickCount64();
+        const auto previousTick = std::exchange(lastTickStarted_, now);
+        const bool wasOnTrack = frame_.has_value();
         auto& displayTiming = demo_ ? demoTiming_ : timing_;
         auto& lapCounters = demo_ ? demoLapCounters_ : lapCounters_;
         bool timingReset = false;
         frame_ = standaloneDemo_ ? std::optional<Frame>(preview()) : source_.read(status_, timingReset);
+        const auto readMs = GetTickCount64() - now;
         if (timingReset && !sourceTimingReset_) {
             timing_.reset();
             lastLapTracker_.restartLap();
@@ -1726,7 +1732,9 @@ class Hud {
         if (!onTrack || (lights >= 1 && lights <= 5)) greenUntil_ = 0;
         previousStartLights_ = lights;
         coveringWindow_ = nullptr;
+        const auto visibilityStarted = GetTickCount64();
         const auto exposure = !onTrack ? RaceExposure::NotDriving : (standaloneDemo_ ? RaceExposure::Demo : raceRoomExposure());
+        const auto visibilityMs = GetTickCount64() - visibilityStarted;
         visible_ = exposure == RaceExposure::Uncovered || exposure == RaceExposure::Demo;
         updateDeltaShortcut();
         if (onTrack) {
@@ -1776,6 +1784,19 @@ class Hud {
         if (noticeUntil_ && (!visible_ || GetTickCount64() >= noticeUntil_)) {
             noticeUntil_ = 0;
             ShowWindow(notice_.window, SW_HIDE);
+        }
+        const auto finished = GetTickCount64();
+        const auto interval = previousTick ? now - previousTick : 0;
+        if ((onTrack || wasOnTrack) && (interval >= slowHudOperationMs || finished - now >= slowHudOperationMs)) {
+            timingLog_.write("slow_tick interval_ms=" + std::to_string(interval) +
+                " work_ms=" + std::to_string(finished - now) + " telemetry_ms=" + std::to_string(readMs) +
+                " visibility_ms=" + std::to_string(visibilityMs));
+        }
+        const auto wheelPoll = wheelButtons_.pollingSince();
+        if (wheelPoll && wheelPoll != lastLoggedWheelPoll_ && wheelPoll <= finished &&
+            finished - wheelPoll >= slowHudOperationMs) {
+            lastLoggedWheelPoll_ = wheelPoll;
+            timingLog_.write("slow_controller duration_ms=" + std::to_string(finished - wheelPoll));
         }
     }
 
@@ -3463,9 +3484,16 @@ class Hud {
             }
             return 0;
         }
-        case WM_PAINT:
+        case WM_PAINT: {
+            const auto started = GetTickCount64();
             paint(widget);
+            const auto duration = GetTickCount64() - started;
+            if (duration >= slowHudOperationMs) {
+                timingLog_.write("slow_paint widget=" + std::string(widget.name[0] ? widget.name : "controls") +
+                    " duration_ms=" + std::to_string(duration));
+            }
             return 0;
+        }
         case WM_TIMER:
             tick();
             return 0;

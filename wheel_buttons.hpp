@@ -9,8 +9,13 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -21,7 +26,9 @@ struct WheelButton {
     bool held = true;
 };
 
-class WheelButtons {
+namespace wheelButtonsDetail {
+
+class DirectInputButtons {
     using Input = Microsoft::WRL::ComPtr<IDirectInput8W>;
     using Controller = Microsoft::WRL::ComPtr<IDirectInputDevice8W>;
 
@@ -43,7 +50,7 @@ class WheelButtons {
     ULONGLONG nextScan_ = 0;
 
     static BOOL CALLBACK collectDevice(const DIDEVICEINSTANCEW* info, void* context) {
-        auto& self = *static_cast<WheelButtons*>(context);
+        auto& self = *static_cast<DirectInputButtons*>(context);
         const auto known = std::find_if(self.devices_.begin(), self.devices_.end(), [&](const Device& device) {
             return IsEqualGUID(device.id, info->guidInstance);
         });
@@ -153,10 +160,10 @@ class WheelButtons {
     }
 
 public:
-    WheelButtons() = default;
-    WheelButtons(const WheelButtons&) = delete;
-    WheelButtons& operator=(const WheelButtons&) = delete;
-    ~WheelButtons() { close(); }
+    DirectInputButtons() = default;
+    DirectInputButtons(const DirectInputButtons&) = delete;
+    DirectInputButtons& operator=(const DirectInputButtons&) = delete;
+    ~DirectInputButtons() { close(); }
 
     void close() {
         for (auto& device : devices_) device.controller->Unacquire();
@@ -178,6 +185,211 @@ public:
         const auto now = GetTickCount64();
         if (now >= nextScan_) scan(now);
         for (auto& device : devices_) pollDevice(device, now);
+        return pressed_;
+    }
+};
+
+} // namespace wheelButtonsDetail
+
+class WheelButtons {
+    static constexpr DWORD pollInterval = 20;
+    static constexpr ULONGLONG sampleLifetime = 250;
+    static constexpr std::size_t sampleLimit = 16;
+
+    struct Sample {
+        ULONGLONG time;
+        std::vector<WheelButton> buttons;
+    };
+
+    struct Request {
+        HWND owner = nullptr;
+        ULONGLONG generation = 0;
+        bool stopping = false;
+    };
+
+    struct State {
+        const HANDLE changed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        std::mutex mutex;
+        Request request;
+        std::deque<Sample> samples;
+        std::atomic<ULONGLONG> nativeSince{0};
+
+        ~State() { if (changed) CloseHandle(changed); }
+    };
+
+    struct DriverCall {
+        std::atomic<ULONGLONG>& since;
+        explicit DriverCall(State& state) : since(state.nativeSince) {
+            since.store((std::max)(1ULL, GetTickCount64()), std::memory_order_relaxed);
+        }
+        ~DriverCall() { since.store(0, std::memory_order_relaxed); }
+    };
+
+    std::shared_ptr<State> state_;
+    std::vector<WheelButton> pressed_;
+    ULONGLONG latestAt_ = 0;
+    bool startFailed_ = false;
+
+    static void run(std::shared_ptr<State> state) {
+        // DirectInput requires a top-level window to outlive its active devices.
+        const HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP,
+            0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!window) return;
+        wheelButtonsDetail::DirectInputButtons input;
+        Request active;
+        for (;;) {
+            Request requested;
+            {
+                const std::lock_guard lock(state->mutex);
+                requested = state->request;
+            }
+            if (requested.stopping) break;
+            if (requested.generation != active.generation) {
+                if (active.owner) {
+                    const DriverCall operation(*state);
+                    input.close();
+                    active.owner = nullptr;
+                    continue;
+                }
+                active = requested;
+            }
+            if (active.owner) {
+                Sample sample;
+                {
+                    const DriverCall operation(*state);
+                    sample.buttons = input.poll(window);
+                }
+                sample.time = GetTickCount64();
+                const std::lock_guard lock(state->mutex);
+                if (state->request.generation == active.generation) {
+                    if (state->samples.size() == sampleLimit) state->samples.pop_front();
+                    state->samples.push_back(std::move(sample));
+                }
+            }
+
+            const auto result = MsgWaitForMultipleObjectsEx(1, &state->changed, active.owner ? pollInterval : INFINITE,
+                                                            QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (result == WAIT_FAILED) break;
+            MSG message{};
+            for (int count = 0; count < 32 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++count) {
+                if (message.message == WM_QUIT) {
+                    const std::lock_guard lock(state->mutex);
+                    state->request.stopping = true;
+                    break;
+                }
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        {
+            const DriverCall operation(*state);
+            input.close();
+        }
+        DestroyWindow(window);
+    }
+
+    void start() {
+        if (startFailed_) return;
+        auto state = std::make_shared<State>();
+        if (state->changed) {
+            try {
+                std::thread(run, state).detach();
+                state_ = std::move(state);
+                return;
+            } catch (const std::system_error&) {
+            }
+        }
+        startFailed_ = true;
+    }
+
+    void setOwner(HWND owner, bool stopping = false) {
+        if (!state_) return;
+        {
+            const std::lock_guard lock(state_->mutex);
+            auto& request = state_->request;
+            if (request.owner == owner && !stopping) return;
+            request = {owner, request.generation + 1, stopping};
+            state_->samples.clear();
+        }
+        SetEvent(state_->changed);
+    }
+
+    void collect(std::deque<Sample>& samples) {
+        const auto now = GetTickCount64();
+        while (!samples.empty() && now - samples.front().time > sampleLifetime) samples.pop_front();
+        if (samples.empty()) {
+            if (now - latestAt_ > sampleLifetime) pressed_.clear();
+            else {
+                pressed_.erase(std::remove_if(pressed_.begin(), pressed_.end(), [](const WheelButton& button) {
+                    return !button.held;
+                }), pressed_.end());
+                for (auto& button : pressed_) button.rising = false;
+            }
+            return;
+        }
+
+        latestAt_ = samples.back().time;
+        pressed_ = std::move(samples.back().buttons);
+        samples.pop_back();
+        for (auto& sample : samples) {
+            for (auto& button : sample.buttons) {
+                if (!button.rising) continue;
+                const auto known = std::find_if(pressed_.begin(), pressed_.end(), [&button](const WheelButton& other) {
+                    return other.index == button.index && other.deviceId == button.deviceId;
+                });
+                if (known == pressed_.end()) {
+                    button.held = false;
+                    pressed_.push_back(std::move(button));
+                } else {
+                    known->rising = true;
+                }
+            }
+        }
+    }
+
+public:
+    WheelButtons() = default;
+    WheelButtons(const WheelButtons&) = delete;
+    WheelButtons& operator=(const WheelButtons&) = delete;
+
+    // The worker retains its state if driver cleanup takes longer than the HUD lifetime.
+    ~WheelButtons() { setOwner(nullptr, true); }
+
+    void close() {
+        pressed_.clear();
+        latestAt_ = 0;
+        setOwner(nullptr);
+    }
+
+    ULONGLONG pollingSince() const {
+        return state_ ? state_->nativeSince.load(std::memory_order_relaxed) : 0;
+    }
+
+    const std::vector<WheelButton>& poll(HWND owner) {
+        if (!owner) {
+            close();
+            return pressed_;
+        }
+        if (!state_) start();
+        if (!state_) return pressed_;
+
+        std::deque<Sample> samples;
+        bool changedOwner = false;
+        {
+            const std::lock_guard lock(state_->mutex);
+            if (state_->request.owner == owner) {
+                samples.swap(state_->samples);
+            } else {
+                changedOwner = true;
+            }
+        }
+        if (changedOwner) {
+            pressed_.clear();
+            latestAt_ = 0;
+            setOwner(owner);
+        } else {
+            collect(samples);
+        }
         return pressed_;
     }
 };
