@@ -2,16 +2,70 @@
 
 #include "raceroom.hpp"
 
+struct LapPoint {
+    float progress, elapsed;
+};
+
+struct LapReference {
+    Seconds time;
+    Splits splits{};
+    std::vector<LapPoint> trace;
+};
+
 struct LastLapComparison {
     Seconds delta, lapTime;
     bool estimated = false;
 };
 
-class LastLapDelta {
-    struct Point {
-        float progress, elapsed;
-    };
+namespace lapReferenceDetail {
 
+inline std::optional<LapPoint> activePoint(const Frame& frame, Seconds timingClock) {
+    const auto clock = timingClock ? timingClock : frame.currentLap;
+    if (frame.lap < 0 || frame.inPitLane == 1 || frame.beforeTimeAttackLine || !clock || !frame.fuel.progress) return {};
+    return LapPoint{*frame.fuel.progress, *clock};
+}
+
+template <class Points>
+Seconds interpolate(const Points& reference, float progress) {
+    if (progress < reference.front().progress) return {};
+    const auto upper = std::lower_bound(reference.begin(), reference.end(), progress,
+        [](const LapPoint& point, float position) { return point.progress < position; });
+    if (upper == reference.end()) return {};
+    if (upper == reference.begin() || upper->progress == progress) return upper->elapsed;
+    const auto lower = upper - 1;
+    const float fraction = (progress - lower->progress) / (upper->progress - lower->progress);
+    return lower->elapsed + fraction * (upper->elapsed - lower->elapsed);
+}
+
+inline Seconds referenceAt(const LapReference& reference, const Frame& frame, float progress) {
+    if (!reference.trace.empty()) return interpolate(reference.trace, progress);
+    const auto& [first, second, third] = reference.splits;
+    if (!first || !second || !third || !frame.sectorStarts) return {};
+    const auto& [start, secondStart, thirdStart] = *frame.sectorStarts;
+    const std::array<LapPoint, 4> sectors{{{start, 0.f}, {secondStart, *first},
+                                          {thirdStart, *first + *second}, {1.f, *reference.time}}};
+    return interpolate(sectors, progress);
+}
+
+inline LastLapComparison compareAt(const LapReference& reference, const Frame& frame, LapPoint current, bool keepInvalid) {
+    if (!reference.time) return {};
+    if (keepInvalid || !frame.lapInvalid) {
+        if (const auto elapsed = referenceAt(reference, frame, current.progress)) {
+            return {current.elapsed - *elapsed, reference.time, reference.trace.empty()};
+        }
+    }
+    return {{}, reference.time};
+}
+
+} // namespace lapReferenceDetail
+
+inline LastLapComparison compareLapReference(const LapReference& reference, const Frame& frame, bool keepInvalid,
+                                             Seconds timingClock = {}) {
+    const auto current = lapReferenceDetail::activePoint(frame, timingClock);
+    return current ? lapReferenceDetail::compareAt(reference, frame, *current, keepInvalid) : LastLapComparison{};
+}
+
+class LastLapDelta {
     struct LapResult {
         Seconds time;
         Splits splits{};
@@ -20,21 +74,23 @@ class LastLapDelta {
     };
 
     struct PendingLap {
-        std::vector<Point> trace;
+        std::vector<LapPoint> trace;
         LapResult older;
         std::optional<LapResult> confirmed;
         ULONGLONG validSince = 0, crossedAt;
+        bool observedFinish;
     };
 
     static constexpr float edgeTolerance = 0.03f;
     static constexpr float sampleSpacing = 0.0005f;
     std::optional<std::array<int, 5>> session_;
-    int lap_ = -1, lastTick_ = -1;
+    int modelId_ = -1, lap_ = -1, lastTick_ = -1;
     LapResult previousBeforeFinish_;
-    std::vector<Point> current_, reference_;
-    LapResult referenceResult_;
+    std::vector<LapPoint> current_;
+    LapReference reference_;
     std::optional<PendingLap> pending_;
     bool incomplete_ = false, invalid_ = false, sawValid_ = false;
+    bool referenceConfirmed_ = false;
 
     void startLap(const Frame& frame, ULONGLONG now) {
         pending_.reset();
@@ -43,7 +99,7 @@ class LastLapDelta {
             if (!observedFinish || incomplete_ || current_.size() < 3 || current_.back().progress < 1.f - edgeTolerance) {
                 current_.clear();
             }
-            pending_ = PendingLap{std::move(current_), previousBeforeFinish_, {}, {}, now};
+            pending_ = PendingLap{std::move(current_), previousBeforeFinish_, {}, {}, now, observedFinish};
         }
         current_.clear();
         incomplete_ = invalid_ = sawValid_ = false;
@@ -79,46 +135,27 @@ class LastLapDelta {
         }
         if (now - pending.validSince < 150) return;
 
-        referenceResult_ = *result;
-        reference_.clear();
-        const auto elapsed = *referenceResult_.time;
+        reference_.time = result->time;
+        reference_.splits = result->splits;
+        reference_.trace.clear();
+        referenceConfirmed_ = pending.observedFinish;
+        const auto elapsed = *result->time;
         if (!pending.trace.empty()) {
             const auto finish = pending.trace.back().elapsed;
             if (elapsed >= finish - 0.15f && elapsed <= finish + 3.f) {
-                reference_ = std::move(pending.trace);
+                reference_.trace = std::move(pending.trace);
                 // The final timed result can reach shared memory before the track position rolls over.
-                while (reference_.size() > 1 && (reference_.back().progress >= 1.f || reference_.back().elapsed > elapsed)) {
-                    reference_.pop_back();
+                auto& trace = reference_.trace;
+                while (trace.size() > 1 && (trace.back().progress >= 1.f || trace.back().elapsed > elapsed)) {
+                    trace.pop_back();
                 }
-                reference_.push_back({1.f, elapsed});
+                trace.push_back({1.f, elapsed});
             }
         }
         pending_.reset();
     }
 
-    template <class Points>
-    static Seconds interpolate(const Points& reference, float progress) {
-        if (progress < reference.front().progress) return {};
-        const auto upper = std::lower_bound(reference.begin(), reference.end(), progress,
-            [](const Point& point, float position) { return point.progress < position; });
-        if (upper == reference.end()) return {};
-        if (upper == reference.begin() || upper->progress == progress) return upper->elapsed;
-        const auto lower = upper - 1;
-        const float fraction = (progress - lower->progress) / (upper->progress - lower->progress);
-        return lower->elapsed + fraction * (upper->elapsed - lower->elapsed);
-    }
-
-    Seconds referenceAt(const Frame& frame, float progress) const {
-        if (!reference_.empty()) return interpolate(reference_, progress);
-        const auto& [first, second, third] = referenceResult_.splits;
-        if (!referenceResult_.time || !first || !second || !third || !frame.sectorStarts) return {};
-        const auto& [start, secondStart, thirdStart] = *frame.sectorStarts;
-        const std::array<Point, 4> sectors{{{start, 0.f}, {secondStart, *first},
-                                            {thirdStart, *first + *second}, {1.f, *referenceResult_.time}}};
-        return interpolate(sectors, progress);
-    }
-
-    bool record(const Frame& frame, Point point) {
+    bool record(const Frame& frame, LapPoint point) {
         const float start = frame.sectorStarts ? (*frame.sectorStarts)[0] : 0.f;
         if (point.progress < start) return false;
         if (current_.empty()) {
@@ -147,6 +184,9 @@ class LastLapDelta {
     }
 
 public:
+    const LapReference& reference() const { return reference_; }
+    bool referenceConfirmed() const { return referenceConfirmed_; }
+
     void reset() { *this = {}; }
 
     void restartLap() {
@@ -158,17 +198,18 @@ public:
 
     LastLapComparison update(const Frame& frame, bool keepInvalid, ULONGLONG now, Seconds timingClock = {}) {
         if (frame.lap < 0) return {};
-        if (session_ != frame.session) {
+        if (session_ != frame.session || modelId_ != frame.modelId) {
             reset();
             session_ = frame.session;
+            modelId_ = frame.modelId;
         } else if (frame.lap < lap_ || (frame.simulationTicks >= 0 && frame.simulationTicks < lastTick_)) {
             restartLap();
         }
         if (lap_ < 0) {
             lap_ = frame.lap;
             previousBeforeFinish_ = {frame.previousLap, frame.previous};
-            if (lap_ > 0 && !referenceResult_.time) {
-                if (const auto result = validResult(frame)) referenceResult_ = *result;
+            if (lap_ > 0 && !reference_.time) {
+                if (const auto result = validResult(frame)) reference_ = {result->time, result->splits, {}};
             }
         }
         if (frame.lap != lap_) startLap(frame, now);
@@ -179,15 +220,11 @@ public:
             incomplete_ = true;
             return {};
         }
-        const auto clock = timingClock ? timingClock : frame.currentLap;
-        if (frame.beforeTimeAttackLine || !clock || !frame.fuel.progress) return {};
-        const Point current{*frame.fuel.progress, *clock};
+        const auto current = lapReferenceDetail::activePoint(frame, timingClock);
+        if (!current) return {};
         // The previous-lap fields may advance just before the completed-lap counter does.
-        if (current.progress < 1.f - edgeTolerance) previousBeforeFinish_ = {frame.previousLap, frame.previous};
-        if (!record(frame, current) || (!keepInvalid && frame.lapInvalid)) return {{}, referenceResult_.time};
-        if (const auto elapsed = referenceAt(frame, current.progress)) {
-            return {current.elapsed - *elapsed, referenceResult_.time, reference_.empty()};
-        }
-        return {{}, referenceResult_.time};
+        if (current->progress < 1.f - edgeTolerance) previousBeforeFinish_ = {frame.previousLap, frame.previous};
+        if (!record(frame, *current)) return {{}, reference_.time};
+        return lapReferenceDetail::compareAt(reference_, frame, *current, keepInvalid);
     }
 };

@@ -15,7 +15,7 @@ inline constexpr wchar_t executable[] = L"TaaqueHUD.exe";
 inline constexpr wchar_t staging[] = L"TaaqueHUD.update.exe";
 inline constexpr wchar_t pending[] = L"TaaqueHUD.pending";
 inline constexpr wchar_t backup[] = L"TaaqueHUD.previous";
-inline constexpr std::array<int, 3> currentVersion{1, 3, 6};
+inline constexpr std::array<int, 3> currentVersion{1, 4, 0};
 inline constexpr wchar_t releasePath[] = L"/repos/MatBlanchard/TaaqueHUD/releases/latest";
 
 struct InternetHandle {

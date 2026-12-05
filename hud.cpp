@@ -6,6 +6,7 @@
 #include "hud_displays.hpp"
 #include "lap_counters.hpp"
 #include "last_lap_delta.hpp"
+#include "personal_records.hpp"
 #include "profile_dialogs.hpp"
 #include "profile_file.hpp"
 #include "radar_sounds.hpp"
@@ -61,6 +62,7 @@ constexpr RECT nextProfilePageButton{694, 414, 734, 448};
 constexpr RECT testModeButton{541, 474, 722, 515};
 constexpr RECT bindDeltaKeyButton{188, 425, 304, 455};
 constexpr RECT clearDeltaKeyButton{188, 461, 304, 487};
+constexpr RECT deltaModeButton{188, 397, 307, 421};
 constexpr RECT radarSoundSelector{456, 107, 736, 141};
 constexpr RECT radarSoundPreviewButton{456, 153, 736, 188};
 constexpr int radarSoundRowHeight = 22;
@@ -104,7 +106,11 @@ constexpr RECT profileRow(int position) {
 }
 
 enum class Kind { Best, Delta, Motec, Tires, PedalGraph, Fuel, General, Radar, StartLights, RaceInfo,
-                  PedalInputs, LastLap, Relative, Damage, Notice, Customize, Editor };
+                  PedalInputs, LastLap, Relative, Damage, DeltaMode, Notice, Customize, Editor };
+enum class DeltaMode { SessionBest, LastValid, PersonalRecord };
+constexpr std::array deltaModeLabels{L"Meilleur tour session", L"Dernier tour valide", L"Record personnel"};
+constexpr std::array deltaModeLogNames{"best", "last", "all_time"};
+constexpr float exampleRecordLap = 90.917f;
 enum class RaceExposure { NotDriving, Demo, WindowUnavailable, Desktop, Covered, Uncovered };
 constexpr std::array raceExposureNames{"not_driving", "demo", "window_unavailable", "desktop", "covered", "uncovered"};
 constexpr std::array lapResetNames{"", "garage_or_session_start", "attach_before_timing", "session_changed",
@@ -119,40 +125,41 @@ bool isWidget(Kind kind) {
     return kind == Kind::Best || kind == Kind::Delta || kind == Kind::Motec ||
            kind == Kind::Tires || kind == Kind::PedalGraph || kind == Kind::Fuel || kind == Kind::General ||
            kind == Kind::Radar || kind == Kind::StartLights || kind == Kind::RaceInfo ||
-           kind == Kind::PedalInputs || kind == Kind::LastLap || kind == Kind::Relative || kind == Kind::Damage;
+           kind == Kind::PedalInputs || kind == Kind::LastLap || kind == Kind::Relative || kind == Kind::Damage ||
+           kind == Kind::DeltaMode;
 }
 
 enum DisplayOption { ShowBest, ShowDelta, ShowSectors, ShowEstimate, ShowLast, ShowMotec, ShowTires,
                      TimedSectorsOnly, ShowTelemetry, ShowFuel, ShowGeneral, ShowRadar, ShowStartLights, RadarSound,
                      RadarRound, RadarHideEmpty, KeepInvalidDelta, ShowRaceInfo, ShowPedalInputs, ShowLastLapWidget,
-                     PedalInputsVertical, ShowRelative, ShowDamage, OptionCount };
+                     PedalInputsVertical, ShowRelative, ShowDamage, ShowDeltaMode, OptionCount };
 constexpr std::array<bool, OptionCount> defaultDisplayOptions{true, true, true, true, true, true, true, false,
                                                                true, true, true, true, true, true, false, false, true, true,
-                                                               true, true, false, true, true};
+                                                               true, true, false, true, true, true};
 constexpr std::array radarOptions{RadarSound, RadarRound, RadarHideEmpty};
 constexpr std::array widgetOptions{ShowBest, ShowDelta, ShowMotec, ShowTires, ShowTelemetry, ShowFuel, ShowGeneral,
                                    ShowRadar, ShowStartLights, ShowRaceInfo, ShowPedalInputs, ShowLastLapWidget,
-                                   ShowRelative, ShowDamage};
+                                   ShowRelative, ShowDamage, ShowDeltaMode};
 constexpr std::array deltaOptions{ShowDelta, ShowSectors, TimedSectorsOnly, ShowEstimate, ShowLast, KeepInvalidDelta};
 constexpr int deltaOptionTop = 104, deltaOptionHeight = 24;
 constexpr int widgetOptionTop = 105, widgetOptionHeight = 32;
-constexpr int editorTabHeight = 27;
-constexpr int relativeWidgetIndex = 12, damageWidgetIndex = 13;
-constexpr std::array editorTabs{1, 0, 11, 2, 3, 10, 4, 5, 6, 7, relativeWidgetIndex, 8, 9, damageWidgetIndex};
-constexpr std::array editorLabels{L"Barre delta", L"Meilleur tour", L"Dernier tour", L"MoTeC", L"Pneus", L"Pédales",
+constexpr int editorTabHeight = 25;
+constexpr int relativeWidgetIndex = 12, damageWidgetIndex = 13, deltaModeWidgetIndex = 14;
+constexpr std::array editorTabs{1, deltaModeWidgetIndex, 0, 11, 2, 3, 10, 4, 5, 6, 7, relativeWidgetIndex, 8, 9, damageWidgetIndex};
+constexpr std::array editorLabels{L"Barre delta", L"Mode du delta", L"Meilleur tour", L"Dernier tour", L"MoTeC", L"Pneus", L"Pédales",
                                   L"Télémétrie", L"Carburant", L"Informations", L"Radar", L"Relatif", L"Feux de départ",
                                   L"Info de course", L"Dégâts"};
 constexpr std::array optionNames{"showBest", "showDelta", "showSectors", "showEstimate", "showLast", "showMotec", "showTires",
                                  "timedSectorsOnly", "showPedals", "showFuel", "showGeneral", "showRadar", "showStartLights",
                                  "radarSound", "radarRound", "radarHideEmpty", "keepInvalidDelta", "showRaceInfo",
-                                 "showPedalInputs", "showLastLapWidget", "pedalInputsVertical", "showRelative", "showDamage"};
+                                 "showPedalInputs", "showLastLapWidget", "pedalInputsVertical", "showRelative", "showDamage", "showDeltaMode"};
 constexpr std::array optionLabels{
     L"Meilleur tour personnel", L"Widget delta", L"Secteurs", L"Temps au tour estimé", L"Dernier tour", L"Widget MoTeC",
     L"Widget pneus", L"Secteurs chronométrés seulement", L"Télémétrie des pédales", L"Tableau de carburant",
     L"Informations générales", L"Radar de proximité", L"Feux de départ", L"Bip de proximité",
     L"Radar rond", L"Masquer sans adversaire à portée", L"Garder le delta si le tour est invalide", L"Informations de course",
     L"Barres des pédales", L"Chrono du dernier tour", L"Barres verticales",
-    L"Écarts en piste", L"Dégâts par élément",
+    L"Écarts en piste", L"Dégâts par élément", L"Référence active du delta",
 };
 constexpr int raceInfoWidth = 350, raceInfoHeight = 136;
 constexpr int relativeWidth = 386, relativeHeaderHeight = 28, relativeRowHeight = 24;
@@ -498,6 +505,7 @@ class Hud {
         {Kind::LastLap, "lastLap", 40, 168, 238, 72},
         {Kind::Relative, "relative", 40, 250, relativeWidth, defaultRelativeHeight},
         {Kind::Damage, "damage", 0, 65, damageWidth, damageHeight},
+        {Kind::DeltaMode, "deltaModeWidget", 0, 0, 224, 51},
     }};
     bool demo_, standaloneDemo_;
     int previousStartLights_ = -1;
@@ -575,7 +583,8 @@ class Hud {
     int deltaSwitchKey_ = 0;
     WheelButtons wheelButtons_;
     std::optional<WheelButton> deltaWheelButton_;
-    bool deltaSwitchDown_ = false, capturingDeltaKey_ = false, compareLastLap_ = false;
+    bool deltaSwitchDown_ = false, capturingDeltaKey_ = false;
+    DeltaMode deltaMode_ = DeltaMode::SessionBest, preferredDeltaMode_ = DeltaMode::SessionBest;
     std::array<bool, 256> deltaCaptureKeys_{};
     ULONGLONG started_ = GetTickCount64();
     std::filesystem::path profileDirectory_;
@@ -585,6 +594,8 @@ class Hud {
     LapTiming timing_, demoTiming_;
     LastLapDelta lastLapTracker_;
     LastLapComparison lastLapComparison_;
+    PersonalRecords personalRecords_;
+    LastLapComparison recordComparison_;
     TimingLog timingLog_;
     std::optional<std::array<int, 23>> lastTimingLogState_;
     ULONGLONG nextTimingLogSample_ = 0;
@@ -753,7 +764,7 @@ class Hud {
             return false;
         }
         activeProfile_ = id;
-        compareLastLap_ = false;
+        deltaMode_ = preferredDeltaMode_;
         capturingDeltaKey_ = false;
         profileNames_[id] = target && target->name ? *target->name : L"";
         if (!create) {
@@ -850,6 +861,9 @@ class Hud {
         radarMaxDb_ = readInteger("radarMaxDb", defaultRadarMaxDb, radarQuietestDb, radarLoudestDb);
         if (radarMinDb_ > radarMaxDb_) std::swap(radarMinDb_, radarMaxDb_);
         radarPreviewUntil_ = 0;
+        preferredDeltaMode_ = static_cast<DeltaMode>(readInteger("deltaMode", 0, 0,
+                                                               static_cast<int>(deltaModeLabels.size()) - 1));
+        deltaMode_ = preferredDeltaMode_;
         deltaSwitchKey_ = readInteger("deltaSwitchKey", 0, 0, 255);
         if (!supportedDeltaKey(deltaSwitchKey_)) deltaSwitchKey_ = 0;
         deltaSwitchDown_ = deltaSwitchKey_ && keyDown(deltaSwitchKey_);
@@ -936,6 +950,7 @@ class Hud {
              << "  \"radarTone\": " << radarTone_ << ",\n"
              << "  \"radarMinDb\": " << radarMinDb_ << ",\n"
              << "  \"radarMaxDb\": " << radarMaxDb_ << ",\n"
+             << "  \"deltaMode\": " << static_cast<int>(preferredDeltaMode_) << ",\n"
              << "  \"deltaSwitchKey\": " << deltaSwitchKey_ << ",\n"
              << "  \"" << relativeLimitKeys[0] << "\": " << relativeLimits_[0] << ",\n"
              << "  \"" << relativeLimitKeys[1] << "\": " << relativeLimits_[1] << ",\n"
@@ -1108,6 +1123,7 @@ class Hud {
             widget.y = 30;
             break;
         case Kind::Delta: widget.x = centered; widget.y = screenHeight * 2 / 5; break;
+        case Kind::DeltaMode: widget.x = centered; widget.y = std::max(0, screenHeight * 2 / 5 - widget.height - 8); break;
         case Kind::Motec: widget.x = centered; widget.y = screenHeight * 7 / 10; break;
         case Kind::Tires: widget.x = 40; widget.y = screenHeight * 3 / 4; break;
         case Kind::PedalGraph: widget.x = centered; widget.y = std::max(0, screenHeight * 7 / 10 - widget.height - 12); break;
@@ -1147,7 +1163,8 @@ class Hud {
             for (const auto option : deltaOptions) displayOptions_[option] = defaultDisplayOptions[option];
             deltaSwitchKey_ = 0;
             deltaWheelButton_.reset();
-            capturingDeltaKey_ = deltaSwitchDown_ = compareLastLap_ = false;
+            capturingDeltaKey_ = deltaSwitchDown_ = false;
+            deltaMode_ = preferredDeltaMode_ = DeltaMode::SessionBest;
             deltaColors_ = defaultColors;
             for (std::size_t i = 0; i < timingFonts_.size(); ++i) timingFonts_[i] = {0, fontOptions[i].initial};
             widget.height = currentDeltaLayout().height;
@@ -1561,6 +1578,11 @@ class Hud {
         return display;
     }
 
+    void advanceDeltaMode() {
+        deltaMode_ = static_cast<DeltaMode>((static_cast<std::size_t>(deltaMode_) + 1) % deltaModeLabels.size());
+        if (customizeOpen_) refreshEditor();
+    }
+
     void updateDeltaShortcut() {
         const bool modifiers = keyDown(VK_CONTROL) || keyDown(VK_SHIFT) || keyDown(VK_MENU) ||
                                keyDown(VK_LWIN) || keyDown(VK_RWIN);
@@ -1609,8 +1631,7 @@ class Hud {
                        _wcsicmp(button.deviceId.c_str(), deltaWheelButton_->deviceId.c_str()) == 0;
             });
         if ((keyboardEdge || wheelEdge) && visible_ && (standaloneDemo_ || GetForegroundWindow() == raceWindow_)) {
-            compareLastLap_ = !compareLastLap_;
-            if (customizeOpen_) refreshEditor();
+            advanceDeltaMode();
         }
     }
 
@@ -1649,6 +1670,21 @@ class Hud {
         return frame_ && frame_->vehicle.headlights == headlightsOn;
     }
 
+    void updateLapComparisons(const Frame& frame, const LapTiming& timing, ULONGLONG now, bool restarted) {
+        const bool anotherDriver = frame.playerControlled == false;
+        if (restarted || anotherDriver) lastLapTracker_.restartLap();
+        const bool compare = !anotherDriver && !timing.waitingForLap() && !timing.checkingClockReset();
+        const bool keepInvalid = displayOptions_[KeepInvalidDelta];
+        const auto clock = timing.sectorClock();
+        lastLapComparison_ = compare ? lastLapTracker_.update(frame, keepInvalid, now, clock) : LastLapComparison{};
+        const auto candidate = compare && frame.playerControlled.value_or(false) && lastLapTracker_.referenceConfirmed()
+            ? &lastLapTracker_.reference() : nullptr;
+        const auto record = personalRecords_.update({frame.session[0], frame.session[1], frame.modelId}, candidate);
+        recordComparison_ = record && compare ? compareLapReference(*record, frame, keepInvalid, clock)
+                                               : LastLapComparison{};
+        if (record) recordComparison_.lapTime = record->time;
+    }
+
     void tick() {
         const auto now = GetTickCount64();
         const auto previousTick = std::exchange(lastTickStarted_, now);
@@ -1671,10 +1707,7 @@ class Hud {
         if (demo_ && !standaloneDemo_ && frame_) {
             timing_.update(*frame_, displayOptions_[KeepInvalidDelta], now);
             const bool restarted = restartsStint(timing_.takeResetReason());
-            if (restarted) lastLapTracker_.restartLap();
-            if (!timing_.waitingForLap() && !timing_.checkingClockReset()) {
-                lastLapTracker_.update(*frame_, displayOptions_[KeepInvalidDelta], now, timing_.sectorClock());
-            }
+            updateLapComparisons(*frame_, timing_, now, restarted);
             lapCounters_.update(*frame_, now, restarted);
             frame_ = preview();
         }
@@ -1688,14 +1721,14 @@ class Hud {
         updateHeadlightFlash(now);
         if (onTrack) {
             if (demo_) {
-                const auto lap = previousValidLap(&*frame_);
-                lastLapComparison_ = {lap && frame_->currentLap && frame_->fuel.progress
-                    ? Seconds{*frame_->currentLap - *lap * *frame_->fuel.progress} : Seconds{}, lap};
+                const auto exampleComparison = [this](Seconds lap) -> LastLapComparison {
+                    return {lap && frame_->currentLap && frame_->fuel.progress
+                        ? Seconds{*frame_->currentLap - *lap * *frame_->fuel.progress} : Seconds{}, lap};
+                };
+                lastLapComparison_ = exampleComparison(previousValidLap(&*frame_));
+                recordComparison_ = exampleComparison(exampleRecordLap);
             } else {
-                if (restartsStint(lapReset)) lastLapTracker_.restartLap();
-                lastLapComparison_ = displayTiming.waitingForLap() || displayTiming.checkingClockReset()
-                    ? LastLapComparison{} : lastLapTracker_.update(*frame_, displayOptions_[KeepInvalidDelta], now,
-                                                                     displayTiming.sectorClock());
+                updateLapComparisons(*frame_, displayTiming, now, restartsStint(lapReset));
             }
             tractionNotice_.update(*frame_, now);
             lapCounters.update(*frame_, now, restartsStint(lapReset));
@@ -1719,6 +1752,7 @@ class Hud {
             relativeTracker_.reset();
             relativeDisplay_ = {};
             lastLapComparison_ = {};
+            recordComparison_ = {};
         }
         const bool flashOn = (now / motecFlashHalfPeriod) % 2 == 0;
         if (flashOn != motecFlashOn_) {
@@ -1781,6 +1815,7 @@ class Hud {
             }
         }
         logTiming(now, rawDelta, sessionPersonalBest_, exposure, lapReset, lapCounters);
+        if (personalRecords_.takeStorageError()) timingLog_.write("personal_record_storage_error");
         if (noticeUntil_ && (!visible_ || GetTickCount64() >= noticeUntil_)) {
             noticeUntil_ = 0;
             ShowWindow(notice_.window, SW_HIDE);
@@ -1813,11 +1848,11 @@ class Hud {
         const bool runup = frame_ && frame_->beforeTimeAttackLine;
         const bool widgetVisible = IsWindowVisible(widgets_[1].window) != FALSE;
         const bool barVisible = widgetVisible && liveDeltaVisible();
-        const bool holdingDelta = !compareLastLap_ && delta && delta != rawDelta;
+        const bool holdingDelta = deltaMode_ == DeltaMode::SessionBest && delta && delta != rawDelta;
         const std::array<int, 23> state{lap, sector, lapValid, demo_, frame_.has_value(), visible_, widgetVisible, barVisible,
             runup, clock.has_value(), rawBest.has_value(), rawDelta.has_value(), holdingDelta, timing.waitingForLap(),
             timing.checkingClockReset(), timing.waitingForDelta(), displayOptions_[KeepInvalidDelta], activeProfile_,
-            static_cast<int>(exposure), counters.sessionLaps(), counters.stintLaps(), lastLapValid, compareLastLap_};
+            static_cast<int>(exposure), counters.sessionLaps(), counters.stintLaps(), lastLapValid, static_cast<int>(deltaMode_)};
         const bool changed = lastTimingLogState_ != state || lastLoggedCoveringWindow_ != coveringWindow_;
         if (reset == LapReset::None && !changed && (!frame_ || now < nextTimingLogSample_)) return;
         lastTimingLogState_ = state;
@@ -1843,7 +1878,7 @@ class Hud {
              << " waiting_clock=" << timing.waitingForLap() << " clock_check=" << timing.checkingClockReset()
              << " waiting_delta=" << timing.waitingForDelta()
              << " keep_invalid=" << displayOptions_[KeepInvalidDelta] << " held_delta=" << holdingDelta
-             << " delta_reference=" << (compareLastLap_ ? "last" : "best");
+             << " delta_reference=" << deltaModeLogNames[static_cast<std::size_t>(deltaMode_)];
         if (coveringWindow_) {
             DWORD pid{};
             char windowClass[128]{};
@@ -1858,6 +1893,7 @@ class Hud {
         value("best", rawBest);
         value("previous_lap", frame_ ? frame_->previousLap : Seconds{});
         value("last_reference_lap", lastLapComparison_.lapTime);
+        value("all_time_reference_lap", recordComparison_.lapTime);
         value("raw_delta", rawDelta);
         value("shown_delta", barVisible ? delta : Seconds{});
         timingLog_.write(line.str());
@@ -2119,6 +2155,12 @@ class Hud {
         const bool editTires = widget.kind == Kind::Tires;
         const bool editRangeColors = editPedalInputs || (editTires && !editTireFonts_) || (editedWidget_ == 2 && editMotecColors_);
         if (widget.kind == Kind::Radar && editRadarSound(point)) return;
+        if (editDelta && PtInRect(&deltaModeButton, point) && !capturingDeltaKey_) {
+            advanceDeltaMode();
+            preferredDeltaMode_ = deltaMode_;
+            saveLayout();
+            return;
+        }
         if (editDelta && PtInRect(&bindDeltaKeyButton, point)) {
             capturingDeltaKey_ = !capturingDeltaKey_;
             if (capturingDeltaKey_) {
@@ -2134,7 +2176,7 @@ class Hud {
             if (deltaSwitchKey_ || deltaWheelButton_) {
                 deltaSwitchKey_ = 0;
                 deltaWheelButton_.reset();
-                capturingDeltaKey_ = deltaSwitchDown_ = compareLastLap_ = false;
+                capturingDeltaKey_ = deltaSwitchDown_ = false;
                 saveLayout();
                 refreshEditor();
             }
@@ -2606,6 +2648,10 @@ class Hud {
             drawLapTime(canvas.translated(320, 396), L"DERNIER TOUR", 93.047f);
             return;
         }
+        if (widget.kind == Kind::DeltaMode) {
+            drawDeltaMode(canvas.translated(347, 416), widget, exampleRecordLap);
+            return;
+        }
         if (editedWidget_ == 8) {
             drawStartLights(canvas.translated(309, 433), 3);
             return;
@@ -2674,8 +2720,9 @@ class Hud {
         example.previousLap = 93.214f;
         example.lastLapValid = true;
         const std::array<Sector, 3> sample{{{30.871f, Pace::Gain}, {25.918f, Pace::Record}, {35.825f}}};
-        drawDelta(canvas.translated(314, 392), &example, sample, true, false, example.delta,
-                  compareLastLap_ ? example.previousLap : example.personalBest);
+        const auto exampleTime = deltaMode_ == DeltaMode::PersonalRecord ? Seconds{exampleRecordLap}
+            : deltaMode_ == DeltaMode::LastValid ? example.previousLap : example.personalBest;
+        drawDelta(canvas.translated(314, 392), &example, sample, true, false, example.delta, exampleTime);
     }
 
     void drawRadarSoundMenu(const Canvas& canvas) const {
@@ -2699,9 +2746,9 @@ class Hud {
     }
 
     void drawDeltaShortcutSettings(const Canvas& canvas) const {
-        canvas.text(188, 388, L"Raccourci du delta", 13, muted, true);
-        canvas.text(188, 409, capturingDeltaKey_ ? L"Clavier ou volant" :
-                    (compareLastLap_ ? L"Dernier tour valide" : L"Meilleur tour perso"), 11, white);
+        canvas.text(188, 388, L"Référence du delta", 13, muted, true);
+        drawProfileButton(canvas, deltaModeButton, capturingDeltaKey_ ? L"Clavier ou volant"
+            : deltaModeLabels[static_cast<std::size_t>(deltaMode_)], !capturingDeltaKey_);
         std::wstring label = L"Associer une touche";
         if (capturingDeltaKey_) label = L"Annuler";
         else if (deltaWheelButton_) label = L"Bouton " + std::to_wstring(deltaWheelButton_->index + 1);
@@ -2846,12 +2893,18 @@ class Hud {
 
     const LapTiming& displayedTiming() const { return demo_ ? demoTiming_ : timing_; }
 
-    Seconds deltaForDisplay() const {
-        return compareLastLap_ ? lastLapComparison_.delta : (frame_ ? frame_->delta : Seconds{});
+    LastLapComparison activeDeltaComparison() const {
+        switch (deltaMode_) {
+        case DeltaMode::LastValid: return lastLapComparison_;
+        case DeltaMode::PersonalRecord: return recordComparison_;
+        default: return frame_ ? LastLapComparison{frame_->delta, frame_->personalBest} : LastLapComparison{};
+        }
     }
 
+    Seconds deltaForDisplay() const { return activeDeltaComparison().delta; }
+
     bool liveDeltaVisible() const {
-        if (compareLastLap_) return lastLapComparison_.delta.has_value() && !displayedTiming().checkingClockReset();
+        if (deltaMode_ != DeltaMode::SessionBest) return deltaForDisplay().has_value() && !displayedTiming().checkingClockReset();
         return demo_ || !displayedTiming().restarted() || (frame_ && frame_->delta);
     }
 
@@ -3253,6 +3306,16 @@ class Hud {
         canvas.text(14, 49, timeText(value), 30, white, true, false, true);
     }
 
+    void drawDeltaMode(const Canvas& canvas, const Widget& widget, Seconds referenceTime) const {
+        const auto mode = deltaMode_ == DeltaMode::PersonalRecord ? L"Record personnel · All time"
+            : deltaModeLabels[static_cast<std::size_t>(deltaMode_)];
+        const auto time = referenceTime ? timeText(referenceTime)
+            : deltaMode_ == DeltaMode::PersonalRecord ? L"Aucun record enregistré" : L"En attente d’un tour valide";
+        canvas.text(widget.width / 2, 14, mode, 14, accent, true, true, true, L"Segoe UI", widget.width - 12);
+        canvas.text(widget.width / 2, 35, time, referenceTime ? 20 : 13, white, true, true, true,
+                    L"Segoe UI", widget.width - 12);
+    }
+
     void drawPedalInputs(const Canvas& canvas, const Pedals& pedals) const {
         constexpr int barLeft = 54, barRight = pedalInputsWidth - 4;
         constexpr int barTop = 29, barBottom = verticalPedalHeight - 5;
@@ -3380,10 +3443,12 @@ class Hud {
             drawRadar(canvas, frame_ ? frame_->radar : RadarTelemetry{});
         } else if (widget.kind == Kind::StartLights) {
             drawStartLights(canvas, displayedStartLights());
+        } else if (widget.kind == Kind::DeltaMode) {
+            drawDeltaMode(canvas, widget, activeDeltaComparison().lapTime);
         } else {
-            const auto referenceTime = compareLastLap_ ? lastLapComparison_.lapTime : (frame_ ? frame_->personalBest : Seconds{});
+            const auto comparison = activeDeltaComparison();
             drawDelta(canvas, frame_ ? &*frame_ : nullptr, cards_, liveDeltaVisible(), displayedTiming().firstLapAfterReset(),
-                      deltaForDisplay(), referenceTime, compareLastLap_ && lastLapComparison_.estimated);
+                      comparison.delta, comparison.lapTime, comparison.estimated);
         }
         if (solid) {
             BitBlt(target, 0, 0, client.right, client.bottom, buffer, 0, 0, SRCCOPY);
@@ -3633,6 +3698,7 @@ public:
 
     int run(HINSTANCE instance) {
         initializeProfiles();
+        if (!profileDirectory_.empty()) personalRecords_.open(profileDirectory_ / L"records");
         displays_ = hudDisplays::enumerate();
         if (!profileDirectory_.empty()) {
             if (const auto preference = profileFile::read(profileDirectory_ / L"hud-display.json")) {
@@ -3661,7 +3727,7 @@ public:
             {*this, widgets_[0]}, {*this, widgets_[1]}, {*this, widgets_[2]}, {*this, notice_}, {*this, customize_},
             {*this, editor_}, {*this, widgets_[3]}, {*this, widgets_[4]}, {*this, widgets_[5]}, {*this, widgets_[6]},
             {*this, widgets_[7]}, {*this, widgets_[8]}, {*this, widgets_[9]}, {*this, widgets_[10]}, {*this, widgets_[11]},
-            {*this, widgets_[relativeWidgetIndex]}, {*this, widgets_[damageWidgetIndex]},
+            {*this, widgets_[relativeWidgetIndex]}, {*this, widgets_[damageWidgetIndex]}, {*this, widgets_[deltaModeWidgetIndex]},
         }};
         for (auto& binding : bindings) {
             auto& widget = binding.widget;
@@ -3702,6 +3768,8 @@ public:
         DestroyWindow(customize_.window);
         DestroyWindow(editor_.window);
         for (auto& widget : widgets_) DestroyWindow(widget.window);
+        personalRecords_.finish();
+        if (personalRecords_.takeStorageError()) timingLog_.write("personal_record_storage_error");
         timingLog_.write("stop");
         return result == -1 ? 1 : 0;
     }

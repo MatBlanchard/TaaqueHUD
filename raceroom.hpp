@@ -107,6 +107,7 @@ struct Frame {
     Splits current, previous, reference, records, personalBestSplits;
     std::optional<int> gear;
     int modelId = -1, numGears = -1, simulationTicks = -1;
+    std::optional<bool> playerControlled;
     std::optional<std::array<double, 3>> position;
     double engineTorque = 0.0;
     std::array<float, 2> rearWheelAngularSpeed{};
@@ -248,8 +249,10 @@ inline std::optional<Frame> decode(const void* data, std::wstring& status, bool&
     for (std::size_t i = 0; i < records.size(); ++i) frame.records[i] = positive(records[i]);
 
     std::array<float, 3> engine{};
-    int gear{};
+    int gear{}, controlType = -1;
     float carSpeed{};
+    read(controlType, 1388);
+    if (controlType >= 0) frame.playerControlled = controlType == 0; // RaceRoom's R3E_CONTROL_PLAYER.
     read(carSpeed, 1392);
     if (carSpeed >= 0.f && carSpeed < 500.f) frame.speedKmh = carSpeed * 3.6f;
     read(engine, 1396);
