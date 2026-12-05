@@ -1695,24 +1695,14 @@ class Hud {
         }
 
         const auto sessionComparison = sessionBestComparison(frame, timing, officialSessionBest);
-        const auto& [first, second, third] = frame.personalBestSplits;
-        const bool coherentSplits = officialSessionBest && first && second && third &&
-            std::abs(*first + *second + *third - *officialSessionBest) <= 0.05f;
-        const LapReference sessionRecord{officialSessionBest, coherentSplits ? frame.personalBestSplits : Splits{}, {}};
         const auto& lastReference = lastLapTracker_.reference();
-        const LapReference* candidate = nullptr;
-        if (frame.playerControlled.value_or(false)) {
-            if (sessionRecord.time) candidate = &sessionRecord;
-            if (compare && lastLapTracker_.referenceConfirmed() && lastReference.time &&
-                (!candidate || lastReference.time < sessionRecord.time ||
-                 (lastReference.time == sessionRecord.time && (!lastReference.trace.empty() || !coherentSplits)))) {
-                candidate = &lastReference;
-            }
-        }
+        const auto candidate = compare && frame.playerControlled.value_or(false) && lastLapTracker_.referenceConfirmed() &&
+            !lastReference.trace.empty() ? &lastReference : nullptr;
         const auto record = personalRecords_.update({frame.session[0], frame.session[1], frame.modelId}, candidate);
         const bool sameSessionReference = record && record->time == sessionComparison.lapTime;
-        recordNeedsTrace_ = record && record->trace.empty() && !sameSessionReference;
-        if (!record || (sameSessionReference && sessionComparison.delta)) {
+        const bool sessionIsFaster = record && sessionComparison.lapTime && sessionComparison.lapTime < record->time;
+        recordNeedsTrace_ = record && record->trace.empty() && !sameSessionReference && !sessionIsFaster;
+        if (!record || sessionIsFaster || (sameSessionReference && sessionComparison.delta)) {
             recordComparison_ = sessionComparison;
         } else {
             recordComparison_ = compare && !record->trace.empty()

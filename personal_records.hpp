@@ -259,7 +259,7 @@ public:
             }
         }
         if (loadedRecord && better(*loadedRecord, current)) current = std::move(loadedRecord);
-        const bool changed = completed && better(*completed, current) && valid(*completed);
+        const bool changed = completed && !completed->trace.empty() && better(*completed, current) && valid(*completed);
         if (changed) current = std::make_shared<const LapReference>(*completed);
         if (workerAvailable_ && (first || changed)) {
             {

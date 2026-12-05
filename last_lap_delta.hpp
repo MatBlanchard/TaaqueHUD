@@ -148,13 +148,15 @@ class LastLapDelta {
         if (!pending.trace.empty()) {
             const auto finish = pending.trace.back().elapsed;
             if (elapsed >= finish - 0.15f && elapsed <= finish + 3.f) {
-                reference_.trace = std::move(pending.trace);
                 // The final timed result can reach shared memory before the track position rolls over.
-                auto& trace = reference_.trace;
+                auto& trace = pending.trace;
                 while (trace.size() > 1 && (trace.back().progress >= 1.f || trace.back().elapsed > elapsed)) {
                     trace.pop_back();
                 }
-                trace.push_back({1.f, elapsed});
+                if (trace.size() >= 3 && trace.back().progress >= 1.f - edgeTolerance) {
+                    trace.push_back({1.f, elapsed});
+                    reference_.trace = std::move(trace);
+                }
             }
         }
         pending_.reset();
