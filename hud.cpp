@@ -596,6 +596,7 @@ class Hud {
     LastLapComparison lastLapComparison_;
     PersonalRecords personalRecords_;
     LastLapComparison recordComparison_;
+    bool recordNeedsTrace_ = false;
     TimingLog timingLog_;
     std::optional<std::array<int, 23>> lastTimingLogState_;
     ULONGLONG nextTimingLogSample_ = 0;
@@ -1675,7 +1676,7 @@ class Hud {
     LastLapComparison sessionBestComparison(const Frame& frame, const LapTiming& timing, Seconds best) const {
         if (!best || frame.playerControlled == false) return {};
         const bool compare = frame.personalBest == best && !timing.waitingForLap() && !timing.checkingClockReset() &&
-            !timing.waitingForDelta() && !frame.beforeTimeAttackLine && frame.inPitLane != 1 &&
+            !timing.waitingForDelta() && !lapReferenceDetail::beforeLapStart(frame, timing.sectorClock()) && frame.inPitLane != 1 &&
             (!frame.lapInvalid || displayOptions_[KeepInvalidDelta]);
         return {compare ? frame.delta : Seconds{}, best};
     }
@@ -1709,13 +1710,14 @@ class Hud {
             }
         }
         const auto record = personalRecords_.update({frame.session[0], frame.session[1], frame.modelId}, candidate);
-        if (!record) {
+        const bool sameSessionReference = record && record->time == sessionComparison.lapTime;
+        recordNeedsTrace_ = record && record->trace.empty() && !sameSessionReference;
+        if (!record || (sameSessionReference && sessionComparison.delta)) {
             recordComparison_ = sessionComparison;
         } else {
-            recordComparison_ = compare ? compareLapReference(*record, frame, keepInvalid, clock) : LastLapComparison{};
+            recordComparison_ = compare && !record->trace.empty()
+                ? compareLapReference(*record, frame, keepInvalid, clock) : LastLapComparison{};
             recordComparison_.lapTime = record->time;
-            if (record->time == sessionComparison.lapTime && sessionComparison.delta &&
-                (!recordComparison_.delta || record->trace.empty())) recordComparison_ = sessionComparison;
         }
     }
 
@@ -1762,6 +1764,7 @@ class Hud {
                 };
                 lastLapComparison_ = exampleComparison(previousValidLap(&*frame_));
                 recordComparison_ = exampleComparison(exampleRecordLap);
+                recordNeedsTrace_ = false;
             } else {
                 updateLapComparisons(*frame_, displayTiming, now, restartsStint(lapReset), officialSessionBest);
             }
@@ -1788,6 +1791,7 @@ class Hud {
             relativeDisplay_ = {};
             lastLapComparison_ = {};
             recordComparison_ = {};
+            recordNeedsTrace_ = false;
         }
         const bool flashOn = (now / motecFlashHalfPeriod) % 2 == 0;
         if (flashOn != motecFlashOn_) {
@@ -1919,6 +1923,7 @@ class Hud {
              << " waiting_clock=" << timing.waitingForLap() << " clock_check=" << timing.checkingClockReset()
              << " waiting_delta=" << timing.waitingForDelta()
              << " keep_invalid=" << displayOptions_[KeepInvalidDelta] << " held_delta=" << holdingDelta
+             << " all_time_needs_trace=" << recordNeedsTrace_
              << " delta_reference=" << deltaModeLogNames[static_cast<std::size_t>(deltaMode_)];
         if (coveringWindow_) {
             DWORD pid{};
@@ -3352,13 +3357,13 @@ class Hud {
         canvas.text(14, 49, timeText(value), 30, white, true, false, true);
     }
 
-    void drawDeltaMode(const Canvas& canvas, const Widget& widget, Seconds referenceTime) const {
+    void drawDeltaMode(const Canvas& canvas, const Widget& widget, Seconds referenceTime, bool needsTrace = false) const {
         const auto mode = deltaMode_ == DeltaMode::PersonalRecord ? L"Record personnel · All time"
             : deltaModeLabels[static_cast<std::size_t>(deltaMode_)];
-        const auto time = referenceTime ? timeText(referenceTime)
+        const auto time = referenceTime ? timeText(referenceTime) + (needsTrace ? L" · Trace à enregistrer" : L"")
             : deltaMode_ == DeltaMode::PersonalRecord ? L"Aucun record enregistré" : L"En attente d’un tour valide";
         canvas.text(widget.width / 2, 14, mode, 14, accent, true, true, true, L"Segoe UI", widget.width - 12);
-        canvas.text(widget.width / 2, 35, time, referenceTime ? 20 : 13, white, true, true, true,
+        canvas.text(widget.width / 2, 35, time, referenceTime && !needsTrace ? 20 : 13, white, true, true, true,
                     L"Segoe UI", widget.width - 12);
     }
 
@@ -3490,7 +3495,8 @@ class Hud {
         } else if (widget.kind == Kind::StartLights) {
             drawStartLights(canvas, displayedStartLights());
         } else if (widget.kind == Kind::DeltaMode) {
-            drawDeltaMode(canvas, widget, activeDeltaComparison().lapTime);
+            drawDeltaMode(canvas, widget, activeDeltaComparison().lapTime,
+                          deltaMode_ == DeltaMode::PersonalRecord && recordNeedsTrace_);
         } else {
             const auto comparison = activeDeltaComparison();
             drawDelta(canvas, frame_ ? &*frame_ : nullptr, cards_, liveDeltaVisible(), displayedTiming().firstLapAfterReset(),

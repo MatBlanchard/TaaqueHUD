@@ -19,9 +19,14 @@ struct LastLapComparison {
 
 namespace lapReferenceDetail {
 
+inline bool beforeLapStart(const Frame& frame, Seconds timingClock) {
+    // RaceRoom can report sector zero late in a timed lap. An active clock distinguishes it from the run-up.
+    return frame.beforeTimeAttackLine && timingClock.value_or(0.f) <= 0.f;
+}
+
 inline std::optional<LapPoint> activePoint(const Frame& frame, Seconds timingClock) {
     const auto clock = timingClock ? timingClock : frame.currentLap;
-    if (frame.lap < 0 || frame.inPitLane == 1 || frame.beforeTimeAttackLine || !clock || !frame.fuel.progress) return {};
+    if (frame.lap < 0 || frame.inPitLane == 1 || beforeLapStart(frame, timingClock) || !clock || !frame.fuel.progress) return {};
     return LapPoint{*frame.fuel.progress, *clock};
 }
 
