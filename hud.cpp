@@ -1670,19 +1670,51 @@ class Hud {
         return frame_ && frame_->vehicle.headlights == headlightsOn;
     }
 
-    void updateLapComparisons(const Frame& frame, const LapTiming& timing, ULONGLONG now, bool restarted) {
+    LastLapComparison sessionBestComparison(const Frame& frame, const LapTiming& timing, Seconds best) const {
+        if (!best || frame.playerControlled == false) return {};
+        const bool compare = frame.personalBest == best && !timing.waitingForLap() && !timing.checkingClockReset() &&
+            !timing.waitingForDelta() && !frame.beforeTimeAttackLine && frame.inPitLane != 1 &&
+            (!frame.lapInvalid || displayOptions_[KeepInvalidDelta]);
+        return {compare ? frame.delta : Seconds{}, best};
+    }
+
+    void updateLapComparisons(const Frame& frame, const LapTiming& timing, ULONGLONG now, bool restarted,
+                              Seconds officialSessionBest) {
         const bool anotherDriver = frame.playerControlled == false;
         if (restarted || anotherDriver) lastLapTracker_.restartLap();
         const bool compare = !anotherDriver && !timing.waitingForLap() && !timing.checkingClockReset();
         const bool keepInvalid = displayOptions_[KeepInvalidDelta];
         const auto clock = timing.sectorClock();
         lastLapComparison_ = compare ? lastLapTracker_.update(frame, keepInvalid, now, clock) : LastLapComparison{};
-        const auto candidate = compare && frame.playerControlled.value_or(false) && lastLapTracker_.referenceConfirmed()
-            ? &lastLapTracker_.reference() : nullptr;
+        if (!anotherDriver && !lastLapComparison_.lapTime) {
+            lastLapComparison_.lapTime = lastLapTracker_.referenceTime(frame);
+            if (!lastLapComparison_.lapTime) lastLapComparison_.lapTime = previousValidLap(&frame);
+        }
+
+        const auto sessionComparison = sessionBestComparison(frame, timing, officialSessionBest);
+        const auto& [first, second, third] = frame.personalBestSplits;
+        const bool coherentSplits = officialSessionBest && first && second && third &&
+            std::abs(*first + *second + *third - *officialSessionBest) <= 0.05f;
+        const LapReference sessionRecord{officialSessionBest, coherentSplits ? frame.personalBestSplits : Splits{}, {}};
+        const auto& lastReference = lastLapTracker_.reference();
+        const LapReference* candidate = nullptr;
+        if (frame.playerControlled.value_or(false)) {
+            if (sessionRecord.time) candidate = &sessionRecord;
+            if (compare && lastLapTracker_.referenceConfirmed() && lastReference.time &&
+                (!candidate || lastReference.time < sessionRecord.time ||
+                 (lastReference.time == sessionRecord.time && (!lastReference.trace.empty() || !coherentSplits)))) {
+                candidate = &lastReference;
+            }
+        }
         const auto record = personalRecords_.update({frame.session[0], frame.session[1], frame.modelId}, candidate);
-        recordComparison_ = record && compare ? compareLapReference(*record, frame, keepInvalid, clock)
-                                               : LastLapComparison{};
-        if (record) recordComparison_.lapTime = record->time;
+        if (!record) {
+            recordComparison_ = sessionComparison;
+        } else {
+            recordComparison_ = compare ? compareLapReference(*record, frame, keepInvalid, clock) : LastLapComparison{};
+            recordComparison_.lapTime = record->time;
+            if (record->time == sessionComparison.lapTime && sessionComparison.delta &&
+                (!recordComparison_.delta || record->trace.empty())) recordComparison_ = sessionComparison;
+        }
     }
 
     void tick() {
@@ -1693,6 +1725,7 @@ class Hud {
         auto& lapCounters = demo_ ? demoLapCounters_ : lapCounters_;
         bool timingReset = false;
         frame_ = standaloneDemo_ ? std::optional<Frame>(preview()) : source_.read(status_, timingReset);
+        const auto officialSessionBest = frame_ ? frame_->personalBest : Seconds{};
         const auto readMs = GetTickCount64() - now;
         if (timingReset && !sourceTimingReset_) {
             timing_.reset();
@@ -1707,7 +1740,7 @@ class Hud {
         if (demo_ && !standaloneDemo_ && frame_) {
             timing_.update(*frame_, displayOptions_[KeepInvalidDelta], now);
             const bool restarted = restartsStint(timing_.takeResetReason());
-            updateLapComparisons(*frame_, timing_, now, restarted);
+            updateLapComparisons(*frame_, timing_, now, restarted, officialSessionBest);
             lapCounters_.update(*frame_, now, restarted);
             frame_ = preview();
         }
@@ -1728,7 +1761,7 @@ class Hud {
                 lastLapComparison_ = exampleComparison(previousValidLap(&*frame_));
                 recordComparison_ = exampleComparison(exampleRecordLap);
             } else {
-                updateLapComparisons(*frame_, displayTiming, now, restartsStint(lapReset));
+                updateLapComparisons(*frame_, displayTiming, now, restartsStint(lapReset), officialSessionBest);
             }
             tractionNotice_.update(*frame_, now);
             lapCounters.update(*frame_, now, restartsStint(lapReset));
@@ -1894,6 +1927,7 @@ class Hud {
         value("previous_lap", frame_ ? frame_->previousLap : Seconds{});
         value("last_reference_lap", lastLapComparison_.lapTime);
         value("all_time_reference_lap", recordComparison_.lapTime);
+        value("active_reference_lap", activeDeltaComparison().lapTime);
         value("raw_delta", rawDelta);
         value("shown_delta", barVisible ? delta : Seconds{});
         timingLog_.write(line.str());
@@ -2895,7 +2929,9 @@ class Hud {
 
     LastLapComparison activeDeltaComparison() const {
         switch (deltaMode_) {
-        case DeltaMode::LastValid: return lastLapComparison_;
+        case DeltaMode::LastValid:
+            if (lastLapComparison_.lapTime) return lastLapComparison_;
+            return frame_ ? sessionBestComparison(*frame_, displayedTiming(), frame_->personalBest) : LastLapComparison{};
         case DeltaMode::PersonalRecord: return recordComparison_;
         default: return frame_ ? LastLapComparison{frame_->delta, frame_->personalBest} : LastLapComparison{};
         }

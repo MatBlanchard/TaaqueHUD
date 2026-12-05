@@ -185,6 +185,9 @@ class LastLapDelta {
 
 public:
     const LapReference& reference() const { return reference_; }
+    Seconds referenceTime(const Frame& frame) const {
+        return session_ == frame.session && modelId_ == frame.modelId ? reference_.time : Seconds{};
+    }
     bool referenceConfirmed() const { return referenceConfirmed_; }
 
     void reset() { *this = {}; }
