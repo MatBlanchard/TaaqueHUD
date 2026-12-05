@@ -1632,7 +1632,7 @@ class Hud {
                 return button.rising && button.index == deltaWheelButton_->index &&
                        _wcsicmp(button.deviceId.c_str(), deltaWheelButton_->deviceId.c_str()) == 0;
             });
-        if ((keyboardEdge || wheelEdge) && visible_ && (standaloneDemo_ || GetForegroundWindow() == raceWindow_)) {
+        if ((keyboardEdge || wheelEdge) && frame_ && frame_->playerControlled != false && !profileDialogOpen_) {
             advanceDeltaMode();
         }
     }
