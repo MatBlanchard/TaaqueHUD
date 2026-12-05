@@ -60,9 +60,9 @@ constexpr RECT importProfileButton{600, 65, 734, 99};
 constexpr RECT previousProfilePageButton{564, 414, 604, 448};
 constexpr RECT nextProfilePageButton{694, 414, 734, 448};
 constexpr RECT testModeButton{541, 474, 722, 515};
-constexpr RECT bindDeltaKeyButton{188, 425, 304, 455};
-constexpr RECT clearDeltaKeyButton{188, 461, 304, 487};
-constexpr RECT deltaModeButton{188, 397, 307, 421};
+constexpr RECT bindDeltaKeyButton{188, 454, 332, 484};
+constexpr RECT clearDeltaKeyButton{343, 454, 421, 484};
+constexpr RECT deltaModeButton{188, 397, 421, 423};
 constexpr RECT radarSoundSelector{456, 107, 736, 141};
 constexpr RECT radarSoundPreviewButton{456, 153, 736, 188};
 constexpr int radarSoundRowHeight = 22;
@@ -1161,13 +1161,15 @@ class Hud {
         switch (widget.kind) {
         case Kind::Delta:
             for (const auto option : deltaOptions) displayOptions_[option] = defaultDisplayOptions[option];
+            deltaColors_ = defaultColors;
+            for (std::size_t i = 0; i < timingFonts_.size(); ++i) timingFonts_[i] = {0, fontOptions[i].initial};
+            widget.height = currentDeltaLayout().height;
+            break;
+        case Kind::DeltaMode:
             deltaSwitchKey_ = 0;
             deltaWheelButton_.reset();
             capturingDeltaKey_ = deltaSwitchDown_ = false;
             deltaMode_ = preferredDeltaMode_ = DeltaMode::SessionBest;
-            deltaColors_ = defaultColors;
-            for (std::size_t i = 0; i < timingFonts_.size(); ++i) timingFonts_[i] = {0, fontOptions[i].initial};
-            widget.height = currentDeltaLayout().height;
             break;
         case Kind::Motec:
             motecColors_ = defaultMotecColors;
@@ -1267,7 +1269,7 @@ class Hud {
         if (window && window == editor_.window && (desktopEditor_ || (edit_ && visible_))) {
             return editorDimensionAt(point) >= 0 ? window : nullptr;
         }
-        if (!edit_ || !visible_ || desktopEditor_) return nullptr;
+        if (!edit_ || !visible_) return nullptr;
         for (const auto& widget : widgets_) {
             if (widget.window == window && !widget.dragging) return window;
         }
@@ -1591,7 +1593,7 @@ class Hud {
         else wheelButtons_.close();
         if (capturingDeltaKey_) {
             const bool canCapture = desktopEditor_ ? GetForegroundWindow() == editor_.window : visible_ && edit_;
-            if (!canCapture || !customizeOpen_ || profilePageOpen_ || editedWidget_ != 1 || keyDown(VK_ESCAPE)) {
+            if (!canCapture || !customizeOpen_ || profilePageOpen_ || editedWidget_ != deltaModeWidgetIndex || keyDown(VK_ESCAPE)) {
                 capturingDeltaKey_ = false;
                 if (customizeOpen_) refreshEditor();
             } else {
@@ -1800,7 +1802,7 @@ class Hud {
         previousStartLights_ = lights;
         coveringWindow_ = nullptr;
         const auto visibilityStarted = GetTickCount64();
-        const auto exposure = !onTrack ? RaceExposure::NotDriving : (standaloneDemo_ ? RaceExposure::Demo : raceRoomExposure());
+        auto exposure = !onTrack ? RaceExposure::NotDriving : (standaloneDemo_ ? RaceExposure::Demo : raceRoomExposure());
         const auto visibilityMs = GetTickCount64() - visibilityStarted;
         visible_ = exposure == RaceExposure::Uncovered || exposure == RaceExposure::Demo;
         updateDeltaShortcut();
@@ -1834,6 +1836,12 @@ class Hud {
         const bool editChord = keyDown(VK_CONTROL) && keyDown(VK_SHIFT) && keyDown(VK_MENU) && keyDown('L');
         if (editChord && !editChordDown_) {
             edit_ = !edit_;
+            if (edit_ && desktopEditor_ && !profileDialogOpen_ && coveringWindow_ == editor_.window) {
+                closeEditor();
+                coveringWindow_ = nullptr;
+                exposure = raceRoomExposure();
+                visible_ = exposure == RaceExposure::Uncovered;
+            }
             for (auto& widget : widgets_) applyMode(widget);
             if (visible_) showLockNotice();
         }
@@ -1972,7 +1980,7 @@ class Hud {
                 ShowWindow(widget.window, show ? SW_SHOWNOACTIVATE : SW_HIDE);
             }
         }
-        const bool showButton = visible_ && edit_ && !desktopEditor_;
+        const bool showButton = visible_ && edit_;
         if (!showButton && customizeOpen_ && !desktopEditor_ && !profileDialogOpen_) closeEditor();
         if (showButton == (IsWindowVisible(customize_.window) != FALSE)) return;
         updateWheelHook(showButton);
@@ -2185,17 +2193,18 @@ class Hud {
 
         auto& widget = widgets_[editedWidget_];
         const bool editDelta = editedWidget_ == 1;
+        const bool editDeltaMode = widget.kind == Kind::DeltaMode;
         const bool editPedalInputs = widget.kind == Kind::PedalInputs;
         const bool editTires = widget.kind == Kind::Tires;
         const bool editRangeColors = editPedalInputs || (editTires && !editTireFonts_) || (editedWidget_ == 2 && editMotecColors_);
         if (widget.kind == Kind::Radar && editRadarSound(point)) return;
-        if (editDelta && PtInRect(&deltaModeButton, point) && !capturingDeltaKey_) {
+        if (editDeltaMode && PtInRect(&deltaModeButton, point) && !capturingDeltaKey_) {
             advanceDeltaMode();
             preferredDeltaMode_ = deltaMode_;
             saveLayout();
             return;
         }
-        if (editDelta && PtInRect(&bindDeltaKeyButton, point)) {
+        if (editDeltaMode && PtInRect(&bindDeltaKeyButton, point)) {
             capturingDeltaKey_ = !capturingDeltaKey_;
             if (capturingDeltaKey_) {
                 wheelButtons_.poll(widgets_.front().window);
@@ -2206,7 +2215,7 @@ class Hud {
             refreshEditor();
             return;
         }
-        if (editDelta && PtInRect(&clearDeltaKeyButton, point)) {
+        if (editDeltaMode && PtInRect(&clearDeltaKeyButton, point)) {
             if (deltaSwitchKey_ || deltaWheelButton_) {
                 deltaSwitchKey_ = 0;
                 deltaWheelButton_.reset();
@@ -2227,6 +2236,7 @@ class Hud {
         } else if (x >= 12 && x < 154 && y >= 76 && y < 76 + editorTabHeight * static_cast<int>(editorTabs.size())) {
             confirmWidgetReset_ = false;
             editedWidget_ = editorTabs[(y - 76) / editorTabHeight];
+            if (editedWidget_ != deltaModeWidgetIndex) capturingDeltaKey_ = false;
             if (editedWidget_ != 7) radarPreviewUntil_ = 0;
             refreshEditor();
         } else if (widget.kind == Kind::Relative && adjustRelativeLimit(point)) {
@@ -2636,7 +2646,7 @@ class Hud {
             return;
         }
         canvas.rect(175, 369, 742, 531, panel);
-        canvas.text(editDelta ? 314 : 188, 388, L"Aperçu", 13, muted, true);
+        canvas.text(widget.kind == Kind::DeltaMode ? 451 : 188, 388, L"Aperçu", 13, muted, true);
         if (editedWidget_ == 7) {
             RadarTelemetry example{};
             example.cars[0] = {3.5f, 6.f};
@@ -2683,7 +2693,8 @@ class Hud {
             return;
         }
         if (widget.kind == Kind::DeltaMode) {
-            drawDeltaMode(canvas.translated(347, 416), widget, exampleRecordLap);
+            drawDeltaShortcutSettings(canvas);
+            drawDeltaMode(canvas.translated(465, 422), widget, exampleRecordLap);
             return;
         }
         if (editedWidget_ == 8) {
@@ -2747,7 +2758,6 @@ class Hud {
         drawEditorTabs(canvas, L"Couleurs", L"Polices", editFonts_);
         if (editFonts_) drawTimingFonts(canvas);
         else drawDeltaColors(canvas);
-        drawDeltaShortcutSettings(canvas);
         Frame example{};
         example.delta = !editFonts_ && selectedColor_ == Loss ? 0.425f : -0.425f;
         example.personalBest = 92.614f;
@@ -2781,15 +2791,15 @@ class Hud {
 
     void drawDeltaShortcutSettings(const Canvas& canvas) const {
         canvas.text(188, 388, L"Référence du delta", 13, muted, true);
-        drawProfileButton(canvas, deltaModeButton, capturingDeltaKey_ ? L"Clavier ou volant"
-            : deltaModeLabels[static_cast<std::size_t>(deltaMode_)], !capturingDeltaKey_);
+        drawProfileButton(canvas, deltaModeButton, deltaModeLabels[static_cast<std::size_t>(deltaMode_)], !capturingDeltaKey_);
+        canvas.text(188, 438, capturingDeltaKey_ ? L"Appuie sur une touche ou un bouton" : L"Raccourci du delta", 13, muted, true);
         std::wstring label = L"Associer une touche";
         if (capturingDeltaKey_) label = L"Annuler";
         else if (deltaWheelButton_) label = L"Bouton " + std::to_wstring(deltaWheelButton_->index + 1);
         else if (deltaSwitchKey_) label = deltaKeyName(deltaSwitchKey_);
         canvas.rect(bindDeltaKeyButton.left, bindDeltaKeyButton.top, bindDeltaKeyButton.right, bindDeltaKeyButton.bottom,
                     RGB(40, 65, 78));
-        canvas.text(246, 440, label, 13, accent, true, true, false, L"Segoe UI", 108);
+        canvas.text(260, 469, label, 13, accent, true, true, false, L"Segoe UI", 132);
         drawProfileButton(canvas, clearDeltaKeyButton, L"Effacer", deltaSwitchKey_ || deltaWheelButton_);
         if (deltaWheelButton_ && !capturingDeltaKey_) {
             const auto& name = deltaWheelButton_->deviceName;
@@ -3441,7 +3451,7 @@ class Hud {
         if (widget.kind == Kind::Customize) {
             canvas.rect(0, 0, 3, h, accent);
             canvas.text(14, h / 2, demo_ ? L"Personnaliser · Mode test" : L"Personnaliser le HUD", 14, white, true);
-            canvas.text(w - 18, h / 2, customizeOpen_ ? L"−" : L"+", 19, accent, true, true);
+            canvas.text(w - 18, h / 2, customizeOpen_ && !desktopEditor_ ? L"−" : L"+", 19, accent, true, true);
         } else if (widget.kind == Kind::Editor) {
             drawEditor(canvas);
         } else if (widget.kind == Kind::Notice) {
@@ -3668,8 +3678,12 @@ class Hud {
             return 0;
         case WM_LBUTTONUP:
             if (widget.kind == Kind::Customize && edit_ && visible_) {
-                if (customizeOpen_) closeEditor();
-                else showEditor();
+                if (profileDialogOpen_) return 0;
+                if (customizeOpen_ && !desktopEditor_) closeEditor();
+                else {
+                    if (desktopEditor_) closeEditor();
+                    showEditor();
+                }
                 return 0;
             }
             if (widget.kind == Kind::Editor) {
